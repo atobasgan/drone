@@ -13,10 +13,10 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/DroneCommand.msg"
   "msg/CommandList.msg"
   "msg/Feedback.msg"
+  "msg/VoiceText.msg"
   DEPENDENCIES builtin_interfaces
 )
 
 ament_export_dependencies(rosidl_default_runtime)
 
 ament_package()
-
