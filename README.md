@@ -1,4 +1,4 @@
-# 🚁 Otonom Ses ve LLM Kontrollü İHA Sistemi
+# Otonom Ses ve LLM Kontrollü İHA Sistemi
 
 Bu proje, sesli komutlar ve Büyük Dil Modelleri (LLM) aracılığıyla PX4 Autopilot ve ROS 2 tabanlı otonom insansız hava araçlarının (İHA / Multirotor) görev planlamasını ve güvenli kontrolünü gerçekleştiren iki katmanlı bir otonom uçuş kontrol sistemidir.
 
