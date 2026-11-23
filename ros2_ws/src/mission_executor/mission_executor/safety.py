@@ -3,123 +3,382 @@
 """
 safety.py: Güvenlik ve Doğrulama Katmanı (Safety Validator).
 -----------------------------------------------------------
-Görev 1.5 Kapsamı:
 LLM veya kullanıcıdan gelen komutları drona göndermeden ve yürütmeden önce
 fiziksel limitler, coğrafi sınırlar ve uçuş güvenliği açısından doğrular.
 
-Özellikler:
-1. İrtifa limit denetimi (min/max tavan).
-2. Tekil adım mesafe ve dönüş açısı sınırları.
-3. Yön ('ileri', 'geri', 'sag', 'sol', vb.) geçerlilik denetimi.
-4. Acil durum / durdurma denetimi.
+TEK KAYNAK İLKESİ: Komutun hedef pozu (x, y, z, yaw) YALNIZCA burada hesaplanır
+(hedef_hesapla). executor_node aynı fonksiyonu kullanır; yani "doğrulanan hedef"
+ile "uçulan hedef" asla birbirinden farklı olamaz.
+
+Kontroller:
+1. Durum: yerdeyken yalnızca kalk / bekle / hiz_ayarla / dur; havadayken kalk yok;
+   in ve eve_don yalnızca havadayken.
+2. İrtifa: havadaki her hedef MIN_UCUS_IRTIFA..MAX_IRTIFA aralığında olmalı
+   (yere inmek için 'in' kullanılır; "0 m'ye in" drone'u offboard'da yere sürmez).
+3. Mesafe: tek adımda en fazla MAX_TEKIL_MESAFE (git_koordinat hariç).
+4. Geofence: hedef, NED orijinine (kalkış noktası) yatayda GEOFENCE_YARICAP içinde.
+5. git_koordinat: (0, 0) ve aralık dışı reddedilir; PX4'ün NED orijini (ref_lat/ref_lon)
+   bilinmeden hedef hesaplanmaz.
+6. Batarya: MIN_BATARYA altında yeni hareket kabul edilmez (in / eve_don / dur serbest).
+7. Çok adımlı listeler baştan sona SİMÜLE edilerek kontrol edilir; bir adım bile
+   reddedilirse hiçbiri yürütülmez.
 """
 
-from typing import Tuple, Set
-from drone_interfaces.msg import DroneCommand
+import math
+from dataclasses import dataclass, replace
+from typing import List, Optional, Tuple
 
 
+# ==============================================================================
+# VERİ TİPLERİ
+# ==============================================================================
+@dataclass(frozen=True)
+class Poz:
+    """NED konum (x=kuzey, y=doğu, z=aşağı, metre) + yaw (radyan, 0=kuzey)."""
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    yaw: float = 0.0
+
+    @property
+    def irtifa(self) -> float:
+        return -self.z
+
+
+@dataclass(frozen=True)
+class AracDurumu:
+    """Kontrol anında (ya da simülasyonda) aracın durumu."""
+    poz: Poz
+    havada: bool
+    batarya: float = 1.0                       # 0..1 (bilinmiyorsa 1)
+    ref_latlon: Optional[Tuple[float, float]] = None   # NED orijininin enlem/boylamı
+    hiz: float = 5.0                           # varsayılan uçuş hızı (m/s)
+
+
+@dataclass(frozen=True)
+class Hedef:
+    """
+    Bir komutun yürütücüde ne yapacağı.
+      konum   -> poz'a git (offboard konum setpoint'i)
+      bekle   -> 'saniye' kadar bekle
+      in      -> PX4 LAND
+      eve_don -> PX4 RTL
+      hiz     -> varsayılan hızı 'hiz' yap (anında biter)
+      dur     -> olduğun yerde asılı kal (anında biter)
+    """
+    tip: str
+    poz: Poz
+    saniye: float = 0.0
+    hiz: float = 0.0
+
+
+class Reddedildi(Exception):
+    """Komut güvenlik kontrolünden geçemedi; mesaj kullanıcıya söylenir."""
+
+
+# ==============================================================================
+# YARDIMCI DÖNÜŞÜMLER
+# ==============================================================================
+DUNYA_YONLERI = {
+    'kuzey': (1.0, 0.0), 'guney': (-1.0, 0.0), 'güney': (-1.0, 0.0),
+    'dogu': (0.0, 1.0), 'doğu': (0.0, 1.0), 'bati': (0.0, -1.0), 'batı': (0.0, -1.0),
+}
+GOVDE_YONLERI = {
+    'ileri': (1.0, 0.0), 'geri': (-1.0, 0.0),
+    'sag': (0.0, 1.0), 'sağ': (0.0, 1.0), 'sol': (0.0, -1.0),
+}
+SAG_YONLER = ('sag', 'sağ', 'saga', 'sağa')
+SOL_YONLER = ('sol', 'sola')
+
+
+def aci_sar(aci: float) -> float:
+    """Açıyı [-pi, pi] aralığına sarar."""
+    return math.atan2(math.sin(aci), math.cos(aci))
+
+
+def govde_to_ned(ileri: float, sag: float, yaw: float) -> Tuple[float, float]:
+    """Gövde eksenindeki (ileri, sağ) yer değiştirmeyi NED (kuzey, doğu)'ya çevirir."""
+    c, s = math.cos(yaw), math.sin(yaw)
+    return ileri * c - sag * s, ileri * s + sag * c
+
+
+def enlem_boylam_to_ned(lat: float, lon: float, ref_lat: float, ref_lon: float) -> Tuple[float, float]:
+    """
+    Enlem/boylamı, PX4 yerel çerçevesinin ORİJİNİNE (ref_lat, ref_lon) göre NED metreye çevirir.
+    PX4'ün map_projection'ı ile aynı azimutal eşit uzaklıklı izdüşüm.
+    """
+    R = 6371000.0
+    lat_r, lon_r = math.radians(lat), math.radians(lon)
+    rlat, rlon = math.radians(ref_lat), math.radians(ref_lon)
+    sin_lat, cos_lat = math.sin(lat_r), math.cos(lat_r)
+    sin_ref, cos_ref = math.sin(rlat), math.cos(rlat)
+    cos_dlon = math.cos(lon_r - rlon)
+    arg = max(-1.0, min(1.0, sin_ref * sin_lat + cos_ref * cos_lat * cos_dlon))
+    c = math.acos(arg)
+    k = c / math.sin(c) if abs(c) > 1e-12 else 1.0
+    x = k * (cos_ref * sin_lat - sin_ref * cos_lat * cos_dlon) * R
+    y = k * cos_lat * math.sin(lon_r - rlon) * R
+    return x, y
+
+
+def _sayi(cmd, alan: str) -> float:
+    """Mesaj alanını güvenle float'a çevirir; NaN/inf/eksik -> 0."""
+    try:
+        deger = float(getattr(cmd, alan, 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return deger if math.isfinite(deger) else 0.0
+
+
+def _metin(cmd, alan: str) -> str:
+    return str(getattr(cmd, alan, '') or '').lower().strip()
+
+
+# ==============================================================================
+# GÜVENLİK DOĞRULAYICI
+# ==============================================================================
 class DroneSafetyValidator:
     """Uçuş güvenliği ve komut doğrulama sınıfı."""
 
-    GECERLI_KOMUTLAR: Set[str] = {
+    GECERLI_KOMUTLAR = {
         "kalk", "in", "yuksel", "alcal", "irtifaya_cik",
         "git_yon", "don", "git_koordinat", "bekle", "dur", "eve_don", "hiz_ayarla"
     }
+    GECERLI_YONLER = set(DUNYA_YONLERI) | set(GOVDE_YONLERI)
 
-    GECERLI_YONLER: Set[str] = {
-        "ileri", "geri", "sag", "sağ", "sol",
-        "kuzey", "guney", "güney", "dogu", "doğu", "bati", "batı"
-    }
+    # Havadayken drone'un hareket ettirdiği komutlar (batarya / yerde kontrolü için)
+    HAREKET_KOMUTLARI = {"kalk", "yuksel", "alcal", "irtifaya_cik", "git_yon", "don", "git_koordinat"}
+    # Yerdeyken kabul edilen komutlar
+    YERDE_SERBEST = {"kalk", "bekle", "hiz_ayarla", "dur"}
 
     # Varsayılan Güvenlik Limitleri
-    MAX_IRTIFA: float = 50.0        # Maksimum tavan irtifası (metre)
-    MIN_IRTIFA: float = 0.5         # Minimum kalkış irtifası (metre)
-    MAX_TEKIL_MESAFE: float = 50.0  # Tek bir adımda izin verilen azami mesafe (metre)
-    MAX_BEKLEME_SURESI: float = 60.0 # Azami bekleme süresi (saniye)
-    MIN_HIZ: float = 0.5            # Asgari uçuş hızı (m/s) (~1.8 km/sa)
-    MAX_HIZ: float = 12.0           # Azami güvenli uçuş hızı (m/s) (~43.2 km/sa)
+    MAX_IRTIFA: float = 50.0          # Maksimum tavan irtifası (metre, NED orijinine göre)
+    MIN_UCUS_IRTIFA: float = 2.0      # Havadaki her hedefin en alt irtifası (iniş için 'in')
+    VARSAYILAN_KALKIS: float = 3.0    # "kalk" irtifa verilmezse
+    MAX_TEKIL_MESAFE: float = 50.0    # Tek bir adımda izin verilen azami mesafe (metre)
+    GEOFENCE_YARICAP: float = 300.0   # Kalkış noktasından (NED orijini) yatay azami uzaklık
+    MAX_BEKLEME_SURESI: float = 60.0  # Azami bekleme süresi (saniye)
+    MIN_HIZ: float = 0.5              # Asgari uçuş hızı (m/s)
+    MAX_HIZ: float = 12.0             # Azami güvenli uçuş hızı (m/s)
+    MIN_BATARYA: float = 0.25         # 0..1; altında yeni hareket kabul edilmez
+
+    # ------------------------------------------------------------------ hedef
+    @classmethod
+    def hedef_hesapla(cls, cmd, durum: AracDurumu) -> Hedef:
+        """Komutu, 'durum.poz' referansına göre bir Hedef'e çevirir (limit kontrolü yapmaz)."""
+        ad = _metin(cmd, 'komut')
+        b = durum.poz
+        metre = _sayi(cmd, 'metre')
+
+        if ad == 'kalk':
+            irtifa = metre if metre > 0.0 else cls.VARSAYILAN_KALKIS
+            return Hedef('konum', replace(b, z=b.z - irtifa))
+        if ad == 'yuksel':
+            return Hedef('konum', replace(b, z=b.z - metre))
+        if ad == 'alcal':
+            return Hedef('konum', replace(b, z=b.z + metre))
+        if ad == 'irtifaya_cik':
+            return Hedef('konum', replace(b, z=-metre))
+        if ad == 'git_yon':
+            yon = _metin(cmd, 'yon')
+            mesafe = cls.git_yon_mesafesi(cmd, durum)
+            if yon in DUNYA_YONLERI:
+                k, d = DUNYA_YONLERI[yon]
+                dx, dy = k * mesafe, d * mesafe
+            elif yon in GOVDE_YONLERI:
+                i, s = GOVDE_YONLERI[yon]
+                dx, dy = govde_to_ned(i * mesafe, s * mesafe, b.yaw)
+            else:
+                raise Reddedildi(f"Geçersiz yön: '{yon}'")
+            return Hedef('konum', replace(b, x=b.x + dx, y=b.y + dy))
+        if ad == 'don':
+            return Hedef('konum', replace(b, yaw=aci_sar(b.yaw + math.radians(cls.don_acisi(cmd)))))
+        if ad == 'git_koordinat':
+            if durum.ref_latlon is None:
+                raise Reddedildi("GPS referansı (PX4 NED orijini) henüz yok; koordinata gidilemez")
+            x, y = enlem_boylam_to_ned(_sayi(cmd, 'enlem'), _sayi(cmd, 'boylam'), *durum.ref_latlon)
+            z = -metre if metre > 0.0 else b.z
+            return Hedef('konum', replace(b, x=x, y=y, z=z))
+        if ad == 'bekle':
+            return Hedef('bekle', b, saniye=_sayi(cmd, 'saniye'))
+        if ad == 'hiz_ayarla':
+            return Hedef('hiz', b, hiz=cls.hiz_ayari(cmd))
+        if ad == 'dur':
+            return Hedef('dur', b)
+        if ad == 'in':
+            return Hedef('in', b)
+        if ad == 'eve_don':
+            return Hedef('eve_don', Poz(0.0, 0.0, 0.0, b.yaw))
+        raise Reddedildi(f"Bilinmeyen veya desteklenmeyen komut türü: '{ad}'")
+
+    @staticmethod
+    def git_yon_mesafesi(cmd, durum: AracDurumu) -> float:
+        """git_yon için mesafe: 'metre' ya da 'saniye' x hız."""
+        metre = _sayi(cmd, 'metre')
+        if metre > 0.0:
+            return metre
+        hiz = _sayi(cmd, 'hiz')
+        return _sayi(cmd, 'saniye') * (hiz if hiz > 0.0 else durum.hiz)
+
+    @staticmethod
+    def don_acisi(cmd) -> float:
+        """İşaretli dönüş açısı (derece): sağ +, sol -; yön yoksa derecenin işareti."""
+        yon = _metin(cmd, 'yon')
+        derece = _sayi(cmd, 'derece')
+        if yon in SAG_YONLER:
+            return abs(derece)
+        if yon in SOL_YONLER:
+            return -abs(derece)
+        return derece
+
+    @staticmethod
+    def hiz_ayari(cmd) -> float:
+        hiz = _sayi(cmd, 'hiz')
+        return hiz if hiz != 0.0 else _sayi(cmd, 'metre')
+
+    # ------------------------------------------------------------------ kontroller
+    @classmethod
+    def _parametreler(cls, cmd, durum: AracDurumu):
+        ad = _metin(cmd, 'komut')
+        if ad not in cls.GECERLI_KOMUTLAR:
+            raise Reddedildi(f"Bilinmeyen veya desteklenmeyen komut türü: '{ad}'")
+
+        # Komuta özel hız verilmişse (herhangi bir komut)
+        hiz = _sayi(cmd, 'hiz')
+        if ad != 'hiz_ayarla' and hiz != 0.0:
+            if hiz < cls.MIN_HIZ or hiz > cls.MAX_HIZ:
+                raise Reddedildi(
+                    f"Uçuş hızı sınır dışı ({hiz:.1f} m/s); izin verilen {cls.MIN_HIZ}-{cls.MAX_HIZ} m/s")
+
+        metre = _sayi(cmd, 'metre')
+        if ad == 'kalk' and metre < 0.0:
+            raise Reddedildi("Kalkış irtifası negatif olamaz")
+        if ad in ('yuksel', 'alcal', 'irtifaya_cik') and metre <= 0.0:
+            raise Reddedildi(f"{ad}: mesafe/irtifa pozitif olmalıdır (girilen: {metre})")
+        if ad == 'git_yon':
+            if _metin(cmd, 'yon') not in cls.GECERLI_YONLER:
+                raise Reddedildi(f"Geçersiz yön: '{cmd.yon}'")
+            mesafe = cls.git_yon_mesafesi(cmd, durum)
+            if mesafe <= 0.0:
+                raise Reddedildi("Mesafe veya süre pozitif olmalıdır")
+            if mesafe > cls.MAX_TEKIL_MESAFE:
+                raise Reddedildi(
+                    f"Tek adımda maksimum {cls.MAX_TEKIL_MESAFE:g} m gidilebilir (hesaplanan: {mesafe:.1f} m)")
+        if ad == 'don':
+            yon = _metin(cmd, 'yon')
+            if yon and yon not in SAG_YONLER + SOL_YONLER:
+                raise Reddedildi(f"Dönüş yönü geçersiz: '{yon}' (sağ/sol)")
+            aci = abs(cls.don_acisi(cmd))
+            if aci == 0.0 or aci > 360.0:
+                raise Reddedildi(f"Dönüş açısı 0-360 derece aralığında olmalıdır: {cmd.derece}")
+        if ad == 'bekle':
+            s = _sayi(cmd, 'saniye')
+            if s <= 0.0 or s > cls.MAX_BEKLEME_SURESI:
+                raise Reddedildi(f"Bekleme süresi 0-{cls.MAX_BEKLEME_SURESI:g} saniye olmalıdır (girilen: {s})")
+        if ad == 'git_koordinat':
+            lat, lon = _sayi(cmd, 'enlem'), _sayi(cmd, 'boylam')
+            if not (-90.0 <= lat <= 90.0) or not (-180.0 <= lon <= 180.0) or (lat == 0.0 and lon == 0.0):
+                raise Reddedildi(f"Geçersiz koordinat: ({lat}, {lon})")
+            if metre < 0.0:
+                raise Reddedildi("git_koordinat: irtifa negatif olamaz")
+        if ad == 'hiz_ayarla':
+            v = cls.hiz_ayari(cmd)
+            if v < cls.MIN_HIZ or v > cls.MAX_HIZ:
+                raise Reddedildi(
+                    f"Hız ayarı sınır dışı ({v:.1f} m/s); izin verilen {cls.MIN_HIZ}-{cls.MAX_HIZ} m/s")
 
     @classmethod
-    def dogrula(cls, cmd: DroneCommand, mevcut_irtifa: float = 0.0) -> Tuple[bool, str]:
+    def _durum(cls, cmd, durum: AracDurumu):
+        ad = _metin(cmd, 'komut')
+        if not durum.havada:
+            if ad in ('in', 'eve_don'):
+                raise Reddedildi("Zaten yerdeyim")
+            if ad not in cls.YERDE_SERBEST:
+                raise Reddedildi("Yerdeyim, önce kalkış yapmalıyım")
+        elif ad == 'kalk':
+            raise Reddedildi("Zaten havadayım")
+        if ad in cls.HAREKET_KOMUTLARI and durum.batarya < cls.MIN_BATARYA:
+            raise Reddedildi(
+                f"Batarya düşük (%{durum.batarya * 100:.0f}); yalnızca in / eve dön / dur kabul edilir")
+
+    @classmethod
+    def _hedef(cls, cmd, durum: AracDurumu, hedef: Hedef):
+        if hedef.tip != 'konum':
+            return
+        ad = _metin(cmd, 'komut')
+        p, b = hedef.poz, durum.poz
+        if p.irtifa > cls.MAX_IRTIFA:
+            raise Reddedildi(f"İrtifa tavanı ({cls.MAX_IRTIFA:g} m) aşılacak! Hedef irtifa: {p.irtifa:.1f} m")
+        if p.irtifa < cls.MIN_UCUS_IRTIFA:
+            raise Reddedildi(
+                f"Hedef irtifa {p.irtifa:.1f} m çok alçak (en az {cls.MIN_UCUS_IRTIFA:g} m); "
+                "yere inmek için 'in' deyin")
+        if ad != 'git_koordinat':
+            mesafe = math.dist((p.x, p.y, p.z), (b.x, b.y, b.z))
+            if mesafe > cls.MAX_TEKIL_MESAFE:
+                raise Reddedildi(
+                    f"Tek adımda {mesafe:.0f} m, sınır {cls.MAX_TEKIL_MESAFE:g} m")
+        uzaklik = math.hypot(p.x, p.y)
+        if uzaklik > cls.GEOFENCE_YARICAP:
+            raise Reddedildi(
+                f"Hedef kalkış noktasına {uzaklik:.0f} m uzakta; geofence {cls.GEOFENCE_YARICAP:g} m")
+
+    # ------------------------------------------------------------------ dışarıya açık
+    @classmethod
+    def kontrol_et(cls, cmd, durum: AracDurumu) -> Hedef:
+        """Tek komutu kontrol eder. Geçerse Hedef döner, geçmezse Reddedildi fırlatır."""
+        cls._parametreler(cmd, durum)
+        cls._durum(cmd, durum)
+        hedef = cls.hedef_hesapla(cmd, durum)
+        cls._hedef(cmd, durum, hedef)
+        return hedef
+
+    @classmethod
+    def liste_kontrol_et(cls, komutlar, durum: AracDurumu) -> List[Hedef]:
         """
-        Gelen komutun güvenlik sınırları içerisinde olup olmadığını denetler.
-
-        Dönüş:
-            (gecerli: bool, aciklama: str)
+        Çok adımlı listeyi baştan sona simüle ederek kontrol eder (irtifa, konum, yaw,
+        havada/yerde, hız). Bir adım bile reddedilirse 'adım N: sebep' ile Reddedildi fırlatır.
         """
-        komut_tipi = cmd.komut.lower().strip()
+        hedefler = []
+        for i, cmd in enumerate(komutlar, 1):
+            try:
+                hedef = cls.kontrol_et(cmd, durum)
+            except Reddedildi as e:
+                onek = f"{i}. adım: " if len(komutlar) > 1 else ""
+                raise Reddedildi(f"{onek}{e}") from e
+            hedefler.append(hedef)
+            durum = cls.sonraki_durum(durum, hedef)
+        return hedefler
 
-        if komut_tipi not in cls.GECERLI_KOMUTLAR:
-            return False, f"Bilinmeyen veya desteklenmeyen komut türü: '{cmd.komut}'"
+    @staticmethod
+    def sonraki_durum(durum: AracDurumu, hedef: Hedef) -> AracDurumu:
+        """Hedef tamamlandıktan sonraki tahmini durum."""
+        if hedef.tip == 'konum':
+            return replace(durum, poz=hedef.poz, havada=True)
+        if hedef.tip == 'in':
+            return replace(durum, poz=replace(hedef.poz, z=0.0), havada=False)
+        if hedef.tip == 'eve_don':
+            return replace(durum, poz=hedef.poz, havada=False)
+        if hedef.tip == 'hiz':
+            return replace(durum, hiz=hedef.hiz)
+        return durum
 
-        # Özel Hız Denetimi (Herhangi bir komutla birlikte özel hız verilmişse)
-        hiz_degeri = getattr(cmd, 'hiz', 0.0)
-        if hiz_degeri != 0.0:
-            if hiz_degeri < 0.0:
-                return False, f"Uçuş hızı negatif olamaz: {hiz_degeri} m/s"
-            if hiz_degeri < cls.MIN_HIZ:
-                return False, f"Uçuş hızı çok düşük ({hiz_degeri * 3.6:.1f} km/sa < {cls.MIN_HIZ * 3.6:.1f} km/sa)"
-            if hiz_degeri > cls.MAX_HIZ:
-                return False, f"Aşırı hız riski! Hedef hız ({hiz_degeri * 3.6:.1f} km/sa) maksimum limit olan {cls.MAX_HIZ * 3.6:.1f} km/sa sınırını aşıyor."
-
-        # 1. Kalkış denetimi
-        if komut_tipi == "kalk":
-            if cmd.metre < cls.MIN_IRTIFA:
-                return False, f"Kalkış irtifası çok düşük ({cmd.metre:.1f}m < {cls.MIN_IRTIFA}m)"
-            if cmd.metre > cls.MAX_IRTIFA:
-                return False, f"Kalkış irtifası tavan sınırını aşıyor ({cmd.metre:.1f}m > {cls.MAX_IRTIFA}m)"
-
-        # 2. İrtifa değişimi denetimi
-        elif komut_tipi in ("yuksel", "alcal", "irtifaya_cik"):
-            if komut_tipi in ("yuksel", "alcal") and cmd.metre <= 0:
-                return False, f"Yükselme/Alçalma mesafesi pozitif olmalıdır (girilen: {cmd.metre})"
-
-            if komut_tipi == "yuksel":
-                hedef_irtifa = mevcut_irtifa + cmd.metre
-            elif komut_tipi == "alcal":
-                hedef_irtifa = mevcut_irtifa - cmd.metre
-            else:
-                hedef_irtifa = cmd.metre
-
-            if hedef_irtifa > cls.MAX_IRTIFA:
-                return False, f"İrtifa tavanı ({cls.MAX_IRTIFA}m) aşılacak! Hedef irtifa: {hedef_irtifa:.1f}m"
-            if hedef_irtifa < 0.0:
-                return False, f"Yere çarpma riski! Hedef irtifa negatif olamaz: {hedef_irtifa:.1f}m"
-
-        # 3. Yönlü hareket denetimi
-        elif komut_tipi == "git_yon":
-            yon = cmd.yon.lower().strip()
-            if yon not in cls.GECERLI_YONLER:
-                return False, f"Geçersiz yön: '{cmd.yon}'. İzin verilenler: {cls.GECERLI_YONLER}"
-            if cmd.metre <= 0:
-                return False, f"Mesafe pozitif olmalıdır (girilen: {cmd.metre})"
-            if cmd.metre > cls.MAX_TEKIL_MESAFE:
-                return False, f"Tek adımda maksimum {cls.MAX_TEKIL_MESAFE}m gidilebilir (girilen: {cmd.metre}m)"
-
-        # 4. Dönüş denetimi
-        elif komut_tipi == "don":
-            if abs(cmd.derece) > 360:
-                return False, f"Dönüş açısı [-360, 360] aralığında olmalıdır: {cmd.derece}"
-
-        # 5. Bekleme süresi denetimi
-        elif komut_tipi == "bekle":
-            if cmd.saniye <= 0 or cmd.saniye > cls.MAX_BEKLEME_SURESI:
-                return False, f"Bekleme süresi 0-{cls.MAX_BEKLEME_SURESI} saniye arasında olmalıdır (girilen: {cmd.saniye}s)"
-
-        # 6. GPS koordinat denetimi
-        elif komut_tipi == "git_koordinat":
-            if not (-90.0 <= cmd.enlem <= 90.0):
-                return False, f"Geçersiz enlem: {cmd.enlem}"
-            if not (-180.0 <= cmd.boylam <= 180.0):
-                return False, f"Geçersiz boylam: {cmd.boylam}"
-
-        # 7. Hız ayarlama denetimi
-        elif komut_tipi == "hiz_ayarla":
-            hedef_hiz = getattr(cmd, 'hiz', 0.0)
-            if hedef_hiz == 0.0:
-                hedef_hiz = cmd.metre
-            if hedef_hiz < cls.MIN_HIZ or hedef_hiz > cls.MAX_HIZ:
-                return False, f"Hız ayarı sınır dışı ({hedef_hiz * 3.6:.1f} km/sa)! İzin verilen aralık: {cls.MIN_HIZ * 3.6:.1f} - {cls.MAX_HIZ * 3.6:.1f} km/sa"
-
+    # ------------------------------------------------------------------ eski API
+    @classmethod
+    def dogrula(cls, cmd, mevcut_irtifa: float = 0.0) -> Tuple[bool, str]:
+        """
+        Geriye uyumlu tekil kontrol (06_degerlendir.py ve 12_faz3_entegrasyon_testi.py kullanır).
+        Konum bilinmediği için araç orijinde, 'mevcut_irtifa' yüksekliğinde varsayılır;
+        0.3 m üstü 'havada' sayılır. git_koordinat'ta GPS referansı olmadığından yalnızca
+        parametreler kontrol edilir (referans = hedefin kendisi).
+        """
+        havada = mevcut_irtifa > 0.3
+        ref = None
+        if _metin(cmd, 'komut') == 'git_koordinat':
+            ref = (_sayi(cmd, 'enlem'), _sayi(cmd, 'boylam'))
+        durum = AracDurumu(poz=Poz(z=-mevcut_irtifa), havada=havada, ref_latlon=ref)
+        try:
+            cls.kontrol_et(cmd, durum)
+        except Reddedildi as e:
+            return False, str(e)
         return True, "Komut güvenlik filtresinden başarıyla geçti."
-
