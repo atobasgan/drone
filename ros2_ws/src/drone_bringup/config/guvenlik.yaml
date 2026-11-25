@@ -1,0 +1,12 @@
+# mission_executor parametreleri.
+# Guvenlik limitleri (irtifa, mesafe, geofence, hiz, batarya) buradan OKUNMAZ;
+# mission_executor/safety.py icindeki DroneSafetyValidator sinif sabitleridir.
+mission_executor:
+  ros__parameters:
+    frekans_hz: 20.0               # setpoint akisi (PX4 en az 2 Hz ister)
+    varis_esigi_m: 0.5             # "bitti" icin hedefe mesafe
+    varis_hiz_esigi_mps: 0.3       # "bitti" icin hiz
+    yaw_esigi_rad: 0.17            # ~10 derece
+    varis_bekleme_s: 0.3
+    mod_max_deneme: 5
+    telemetri_zaman_asimi_s: 0.5
