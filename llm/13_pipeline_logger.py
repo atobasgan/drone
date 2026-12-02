@@ -72,6 +72,7 @@ class PipelineLogger(Node):
             "hizli_yol": "⚡ HIZLI YOL (LLM'e GİTMEDİ)",
             "acil": "🛑 ACİL DURDURMA (LLM'e GİTMEDİ)",
             "onbellek": "💾 ÖNBELLEK (LLM'e GİTMEDİ)",
+            "yer_rehberi": "📍 YER REHBERİ (LLM'e GİTMEDİ)",
             "llm": "🧠 LLM DEVREDE",
         }.get(msg.kaynak, msg.kaynak)
 
@@ -96,6 +97,8 @@ class PipelineLogger(Node):
                 parca["boylam"] = a.boylam
             if a.tur:
                 parca["tur"] = a.tur
+            if getattr(a, "ad", ""):
+                parca["ad"] = a.ad
             adimlar.append(parca)
 
         self._yaz(

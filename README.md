@@ -77,6 +77,11 @@ source install/setup.bash
   cd PX4-Autopilot
   make px4_sitl gz_x500
   ```
+  Ankara konumlu dünya ile (yer adı komutlarını denemek için):
+  ```bash
+  ./simulasyon/gazebo_ankara.sh
+  ```
+  > Açık bir Gazebo varsa önce kapatın; PX4 çalışan dünyayı yeniden kullanır.
 
 * **Terminal 2 (MicroXRCEAgent Köprüsü):**
   ```bash
@@ -103,6 +108,65 @@ source install/setup.bash
     ]
   }"
   ```
+
+### 3. Konum Modeli ve Yer Adı Komutları
+
+Gazebo yalnızca fizik motorudur; zemin boş ve düzdür (bina/yol yok). Dünya dosyasındaki
+`<spherical_coordinates>` sahnenin (0,0) noktasının enlem/boylamını söyler; drone'un GPS'i
+buradan **sahte** olarak üretilir. Varsayılan dünya Zürih'tedir, `simulasyon/worlds/ankara.sdf`
+ise 39.9120 K / 32.8080 D'dedir (Armada AVM'ye ~215 m).
+
+"X'e git" denince harita/OSM takip edilmez, Gazebo ışınlanmaz: hedef enlem/boylam, PX4'ün
+NED orijinine göre metreye çevrilir (`safety.enlem_boylam_to_ned`) ve drone boş zeminde
+**düz çizgide** oraya uçar. Geofence (`GEOFENCE_YARICAP`, 300 m) kalkış noktasından uzak
+hedefleri reddeder.
+
+Yer adları **çevrimdışı** bir tablodan çözülür (internet yok):
+`ros2_ws/src/mission_executor/config/yerler.json` (kod: `mission_executor/yer_rehberi.py`).
+
+| Cümle | Üretilen komut | Nerede çözülür |
+|---|---|---|
+| "Armada'ya git", "armadaya 20 metre irtifada git" | `git_koordinat {enlem, boylam}` | `llm/04_komut_cozucu.py` (LLM'e gitmez) |
+| "en yakın hastaneye git" | `yakin_yere_git {tur}` | En yakın kaydı `executor_node` drone konumuna göre seçer |
+
+* Gerçek yerlerin koordinatları yaklaşıktır; `TEST ...` kayıtları simülasyon için uydurmadır.
+* Listede olmayan yer adı LLM'e düşer: model `yere_git {ad}` üretir (faz5 eğitimi), koordinatı
+  aşağıdaki harita düğümü bulur. LLM cümlede geçmeyen bir koordinat üretirse komut reddedilir.
+* Yeni yer eklemek için `yerler.json`'a kayıt ekleyip `colcon build` yapın.
+
+#### Harita düğümü (`map_tools`)
+
+```
+parser ─/drone/command─> harita_node ─/drone/command_harita─> mission_executor
+            yere_git {ad}          -> [irtifaya_cik 30] + git_koordinat
+            yakin_yere_git {tur}   -> [irtifaya_cik 30] + git_koordinat
+```
+
+```bash
+colcon build --symlink-install --packages-select drone_interfaces mission_executor map_tools
+ros2 launch map_tools harita_bringup.launch.py saglayici:=yerel   # çevrimdışı (simülasyon)
+ros2 launch map_tools harita_bringup.launch.py saglayici:=osm     # OpenStreetMap (internet)
+ros2 launch map_tools harita_bringup.launch.py saglayici:=google  # GOOGLE_MAPS_API_KEY gerekir
+```
+
+Bu launch, Terminal 3'teki executor'ın yerine geçer (executor'ı kendisi başlatır).
+Ayarlar: `ros2_ws/src/map_tools/config/harita.yaml` (arama yarıçapı 3 km, bulunan yer en çok
+300 m uzakta olabilir, seyir irtifası 30 m). Bulunamayan / uzak / servis hatası olan komut
+TÜMÜYLE reddedilir, drone kıpırdamaz. Elle sorgu: `ros2 launch ... places:=true` ve
+`ros2 service call /map/find_nearest drone_interfaces/srv/FindNearest "{tur: 'hastane', enlem: 39.912, boylam: 32.808}"`.
+Testler (ağa çıkmaz): `python3 -m pytest ros2_ws/src/map_tools/test`.
+
+### 4. Mobil Telsiz Uygulaması (`mobil/` + `mobile_bridge`)
+
+Telefon (Flutter, `mobil/`) yalnızca arayüzdür; bilgisayardaki telsiz köprüsüne bağlanır:
+
+```bash
+ros2 launch mobile_bridge telsiz.launch.py     # terminale ws://<IP>:8765/telsiz?token=... basar
+```
+
+Uygulamada sağ üst menü → *Sunucu adresi* → o satırı gir. İnternet yokken ses köprüdeki
+Whisper'la yazıya çevrilir; ACİL DUR doğrudan yürütücüye gider; komut vermiş telefonun
+bağlantısı koparsa drone durdurulur. Ayrıntı: [mobil/BACKEND_BAGLANTISI.md](mobil/BACKEND_BAGLANTISI.md).
 
 ---
 

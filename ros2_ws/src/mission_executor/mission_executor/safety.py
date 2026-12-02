@@ -18,7 +18,9 @@ Kontroller:
 3. Mesafe: tek adımda en fazla MAX_TEKIL_MESAFE (git_koordinat hariç).
 4. Geofence: hedef, NED orijinine (kalkış noktası) yatayda GEOFENCE_YARICAP içinde.
 5. git_koordinat: (0, 0) ve aralık dışı reddedilir; PX4'ün NED orijini (ref_lat/ref_lon)
-   bilinmeden hedef hesaplanmaz.
+   bilinmeden hedef hesaplanmaz. yakin_yere_git: durum.yerler içinden o türün baz poza
+   en yakın kaydı seçilir (yer_rehberi / yerler.json); kayıt yoksa reddedilir.
+   İkisinde de MAX_TEKIL_MESAFE uygulanmaz, geofence uygulanır.
 6. Batarya: MIN_BATARYA altında yeni hareket kabul edilmez (in / eve_don / dur serbest).
 7. Çok adımlı listeler baştan sona SİMÜLE edilerek kontrol edilir; bir adım bile
    reddedilirse hiçbiri yürütülmez.
@@ -53,6 +55,7 @@ class AracDurumu:
     batarya: float = 1.0                       # 0..1 (bilinmiyorsa 1)
     ref_latlon: Optional[Tuple[float, float]] = None   # NED orijininin enlem/boylamı
     hiz: float = 5.0                           # varsayılan uçuş hızı (m/s)
+    yerler: tuple = ()                         # yakin_yere_git adayları (.ad .tur .enlem .boylam)
 
 
 @dataclass(frozen=True)
@@ -121,6 +124,41 @@ def enlem_boylam_to_ned(lat: float, lon: float, ref_lat: float, ref_lon: float) 
     return x, y
 
 
+def ned_to_enlem_boylam(x: float, y: float, ref_lat: float, ref_lon: float) -> Tuple[float, float]:
+    """enlem_boylam_to_ned'in tersi (PX4 map_projection reproject ile aynı izdüşüm)."""
+    R = 6371000.0
+    xr, yr = x / R, y / R
+    c = math.hypot(xr, yr)
+    if c < 1e-12:
+        return ref_lat, ref_lon
+    rlat, rlon = math.radians(ref_lat), math.radians(ref_lon)
+    sin_c, cos_c = math.sin(c), math.cos(c)
+    sin_ref, cos_ref = math.sin(rlat), math.cos(rlat)
+    lat = math.asin(max(-1.0, min(1.0, cos_c * sin_ref + xr * sin_c * cos_ref / c)))
+    lon = rlon + math.atan2(yr * sin_c, c * cos_ref * cos_c - xr * sin_ref * sin_c)
+    return math.degrees(lat), math.degrees(lon)
+
+
+def en_yakin_yer(tur: str, durum: 'AracDurumu'):
+    """
+    durum.yerler içinden 'tur' türündeki, baz poza (durum.poz) yatayda en yakın kaydı bulur.
+    (yer, x, y, mesafe_m) döner; ref yoksa ya da o türde kayıt yoksa Reddedildi.
+    """
+    if durum.ref_latlon is None:
+        raise Reddedildi("GPS referansı (PX4 NED orijini) henüz yok; yer aranamaz")
+    adaylar = [y for y in durum.yerler if y.tur == tur]
+    if not adaylar:
+        raise Reddedildi(f"Kayıtlı '{tur}' yok (config/yerler.json'a eklenmeli)")
+    b = durum.poz
+    en_iyi = None
+    for yer in adaylar:
+        x, y = enlem_boylam_to_ned(yer.enlem, yer.boylam, *durum.ref_latlon)
+        d = math.hypot(x - b.x, y - b.y)
+        if en_iyi is None or d < en_iyi[3]:
+            en_iyi = (yer, x, y, d)
+    return en_iyi
+
+
 def _sayi(cmd, alan: str) -> float:
     """Mesaj alanını güvenle float'a çevirir; NaN/inf/eksik -> 0."""
     try:
@@ -142,12 +180,15 @@ class DroneSafetyValidator:
 
     GECERLI_KOMUTLAR = {
         "kalk", "in", "yuksel", "alcal", "irtifaya_cik",
-        "git_yon", "don", "git_koordinat", "bekle", "dur", "eve_don", "hiz_ayarla"
+        "git_yon", "don", "git_koordinat", "yakin_yere_git", "bekle", "dur", "eve_don", "hiz_ayarla"
     }
     GECERLI_YONLER = set(DUNYA_YONLERI) | set(GOVDE_YONLERI)
+    # Hedefi mutlak konum olan komutlar: tek adım mesafe sınırı yok, geofence var.
+    KONUMA_GIT_KOMUTLARI = {"git_koordinat", "yakin_yere_git"}
 
     # Havadayken drone'un hareket ettirdiği komutlar (batarya / yerde kontrolü için)
-    HAREKET_KOMUTLARI = {"kalk", "yuksel", "alcal", "irtifaya_cik", "git_yon", "don", "git_koordinat"}
+    HAREKET_KOMUTLARI = {"kalk", "yuksel", "alcal", "irtifaya_cik", "git_yon", "don",
+                         "git_koordinat", "yakin_yere_git"}
     # Yerdeyken kabul edilen komutlar
     YERDE_SERBEST = {"kalk", "bekle", "hiz_ayarla", "dur"}
 
@@ -199,6 +240,9 @@ class DroneSafetyValidator:
             x, y = enlem_boylam_to_ned(_sayi(cmd, 'enlem'), _sayi(cmd, 'boylam'), *durum.ref_latlon)
             z = -metre if metre > 0.0 else b.z
             return Hedef('konum', replace(b, x=x, y=y, z=z))
+        if ad == 'yakin_yere_git':
+            _, x, y, _ = en_yakin_yer(_metin(cmd, 'tur'), durum)
+            return Hedef('konum', replace(b, x=x, y=y))
         if ad == 'bekle':
             return Hedef('bekle', b, saniye=_sayi(cmd, 'saniye'))
         if ad == 'hiz_ayarla':
@@ -240,6 +284,10 @@ class DroneSafetyValidator:
     @classmethod
     def _parametreler(cls, cmd, durum: AracDurumu):
         ad = _metin(cmd, 'komut')
+        if ad == 'yere_git':
+            raise Reddedildi(
+                f"'{_metin(cmd, 'ad')}' yer adı koordinata çevrilemedi: harita düğümü "
+                "(map_tools/harita_node) çalışmıyor")
         if ad not in cls.GECERLI_KOMUTLAR:
             raise Reddedildi(f"Bilinmeyen veya desteklenmeyen komut türü: '{ad}'")
 
@@ -281,6 +329,8 @@ class DroneSafetyValidator:
                 raise Reddedildi(f"Geçersiz koordinat: ({lat}, {lon})")
             if metre < 0.0:
                 raise Reddedildi("git_koordinat: irtifa negatif olamaz")
+        if ad == 'yakin_yere_git' and not _metin(cmd, 'tur'):
+            raise Reddedildi("yakin_yere_git: yer türü (tur) boş")
         if ad == 'hiz_ayarla':
             v = cls.hiz_ayari(cmd)
             if v < cls.MIN_HIZ or v > cls.MAX_HIZ:
@@ -313,7 +363,7 @@ class DroneSafetyValidator:
             raise Reddedildi(
                 f"Hedef irtifa {p.irtifa:.1f} m çok alçak (en az {cls.MIN_UCUS_IRTIFA:g} m); "
                 "yere inmek için 'in' deyin")
-        if ad != 'git_koordinat':
+        if ad not in cls.KONUMA_GIT_KOMUTLARI:
             mesafe = math.dist((p.x, p.y, p.z), (b.x, b.y, b.z))
             if mesafe > cls.MAX_TEKIL_MESAFE:
                 raise Reddedildi(

@@ -22,14 +22,27 @@ BORU HATTI SIRALAMASI (MIMARI.txt 3.9):
     4. Aşama: Fast-Path Regex Bypass (Adım 3 -> <0.2 ms)
        │ (Eşleşmezse)
        ▼
+    4b. Aşama: Yer Rehberi (çevrimdışı yerler.json, internet YOK)
+       │   "armadaya git"          -> git_koordinat {enlem, boylam}
+       │   "en yakın hastaneye git" -> yakin_yere_git {tur}  (en yakını executor seçer)
+       │ (Kayıtlı yer değilse)
+       ▼
     5. Aşama: LRU Önbellek (Aynı cümle hafızadaysa -> 0.001 ms)
        │ (Hafızada yoksa)
        ▼
     6. Aşama: LLM İstemcisi (Adım 1 -> llama-server + JSON Şeması)
+       Koruma: LLM'in ürettiği git_koordinat'ın enlem/boylamı cümlede GEÇMİYORSA
+       (model koordinat uydurduysa) sonuç reddedilir.
+
+YER ADLARI NASIL ÇÖZÜLÜR?
+  - yerler.json'da KAYITLI ad -> burada (4b) doğrudan git_koordinat (LLM'e gitmez).
+  - Kayıtsız ad -> LLM 'yere_git {ad}' üretir (faz5 eğitimi) -> map_tools/harita_node
+    OSM/Google ile koordinat bulur. LLM ASLA koordinat üretmez, yalnızca adı kopyalar.
 """
 
 import time
 import os
+import re
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -71,6 +84,14 @@ llm_ayristir = _mod_llm.llm_komut_ayristir
 llm_isit = getattr(_mod_llm, "llm_isit", None)
 llm_saglikli = getattr(_mod_llm, "llm_saglikli", lambda *a, **kw: False)
 
+# Adım 4b: Çevrimdışı Yer Rehberi (mission_executor paketiyle AYNI kod ve AYNI yerler.json)
+_YER_REHBERI_YOLU = os.path.join(
+    modul_dizini, "..", "ros2_ws", "src", "mission_executor", "mission_executor", "yer_rehberi.py")
+_mod_yer = _modul_yukle("yer_rehberi", os.path.relpath(_YER_REHBERI_YOLU, modul_dizini))
+yerleri_yukle = _mod_yer.yerleri_yukle
+yer_komutu_coz = _mod_yer.yer_komutu_coz
+yakin_yer_komutu_coz = _mod_yer.yakin_yer_komutu_coz
+
 
 # ==============================================================================
 # 2. SABİTLER VE VERİ YAPILARI
@@ -94,7 +115,7 @@ class Cozum:
     """
     metin: str                                  # Normalize edilmiş metin
     adimlar: List[Dict[str, Any]] = field(default_factory=list)  # Komut listesi
-    kaynak: str = ""                            # 'acil' | 'hizli_yol' | 'onbellek' | 'llm' | 'yok'
+    kaynak: str = ""                            # 'acil' | 'hizli_yol' | 'yer_rehberi' | 'onbellek' | 'llm' | 'yok'
     kuyruga_ekle: bool = False                  # Mevcut görevin arkasına mı eklensin?
     sure_ms: float = 0.0                        # Toplam geçen süre (milisaniye)
     llm_ms: float = 0.0                         # LLM'de geçen süre (varsa)
@@ -146,6 +167,26 @@ def bilinmiyor_komutu_var_mi(adimlar: List[Dict[str, Any]]) -> bool:
     return False
 
 
+_SAYI_RE = re.compile(r'-?\d+(?:\.\d+)?')
+
+
+def uydurma_koordinat(metin: str, adimlar: List[Dict[str, Any]]) -> Optional[str]:
+    """
+    LLM'in ürettiği git_koordinat adımlarının enlem/boylamı cümlede yazıyor mu?
+    Yazmıyorsa model koordinatı uydurmuştur (örn. 'kızılaya git' -> rastgele sayılar).
+    Uydurma varsa açıklama metni, yoksa None döner.
+    """
+    sayilar = [float(s) for s in _SAYI_RE.findall(metin)]
+    for adim in adimlar:
+        if adim.get("komut") != "git_koordinat":
+            continue
+        for alan in ("enlem", "boylam"):
+            deger = float(adim.get(alan, 0.0))
+            if not any(abs(deger - s) < 1e-6 for s in sayilar):
+                return f"LLM cümlede olmayan bir koordinat üretti ({alan}={deger}); reddedildi"
+    return None
+
+
 # ==============================================================================
 # 4. KOMUT ÇÖZÜCÜ SINIFI (Orkestratör)
 # ==============================================================================
@@ -156,10 +197,14 @@ class KomutCozucu:
     İçerisinde LRU önbellek (OrderedDict) barındırır.
     """
 
-    def __init__(self, llm_aktif: bool = True, hizli_yol_aktif: bool = True, onbellek_boyutu: int = 256):
+    def __init__(self, llm_aktif: bool = True, hizli_yol_aktif: bool = True, onbellek_boyutu: int = 256,
+                 yer_dosyasi: Optional[str] = None):
         self.llm_aktif = llm_aktif
         self.hizli_yol_aktif = hizli_yol_aktif
         self.onbellek_boyutu = onbellek_boyutu
+        # Çevrimdışı yer rehberi (varsayılan: ros2_ws/src/mission_executor/config/yerler.json).
+        # Dosya bozuksa hata fırlar (sessiz yedek yok).
+        self.yerler = yerleri_yukle(yer_dosyasi)
         # LRU Önbellek: En son kullanılanlar sonda, eskiler başta tutulur
         self._onbellek: OrderedDict[str, List[Dict[str, Any]]] = OrderedDict()
 
@@ -224,6 +269,18 @@ class KomutCozucu:
                     sure_ms=toplam_ms
                 )
 
+        # 4b. Aşama: Yer Rehberi ("armadaya git", "en yakın hastaneye git")
+        yer_adimi = self._yer_coz(govde)
+        if yer_adimi is not None:
+            toplam_ms = (time.perf_counter() - t_baslangic) * 1000
+            return Cozum(
+                metin=metin,
+                adimlar=[yer_adimi],
+                kaynak="yer_rehberi",
+                kuyruga_ekle=kuyruga_ekle_bayragi,
+                sure_ms=toplam_ms
+            )
+
         # 5. Aşama: LRU Önbellek (Cache) Kontrolü
         if govde in self._onbellek:
             # En son kullanılan anahtarı sona taşı (LRU mantığı)
@@ -279,6 +336,20 @@ class KomutCozucu:
                 hata="Anlaşılmadı (bilinmiyor)"
             )
 
+        # Model koordinat uydurduysa (örn. listede olmayan bir yer adı LLM'e düştüyse) reddet
+        uydurma = uydurma_koordinat(govde, ham_adimlar)
+        if uydurma:
+            toplam_ms = (time.perf_counter() - t_baslangic) * 1000
+            return Cozum(
+                metin=metin,
+                adimlar=[],
+                kaynak="llm",
+                kuyruga_ekle=kuyruga_ekle_bayragi,
+                sure_ms=toplam_ms,
+                llm_ms=dt_llm_ms,
+                hata=uydurma
+            )
+
         # Başarılı adımları önbelleğe yaz
         self._onbellege_ekle(govde, ham_adimlar)
 
@@ -291,6 +362,20 @@ class KomutCozucu:
             sure_ms=toplam_ms,
             llm_ms=dt_llm_ms
         )
+
+    def _yer_coz(self, govde: str) -> Optional[Dict[str, Any]]:
+        """Kayıtlı yer adı / 'en yakın <tür>' cümlesini tek adıma çevirir; değilse None."""
+        bulunan = yer_komutu_coz(govde, self.yerler)
+        if bulunan is not None:
+            yer, irtifa = bulunan
+            adim: Dict[str, Any] = {"komut": "git_koordinat", "enlem": yer.enlem, "boylam": yer.boylam}
+            if irtifa > 0.0:
+                adim["irtifa_m"] = irtifa
+            return adim
+        tur = yakin_yer_komutu_coz(govde)
+        if tur is not None:
+            return {"komut": "yakin_yere_git", "tur": tur}
+        return None
 
     def _onbellege_ekle(self, anahtar: str, adimlar: List[Dict[str, Any]]):
         """Önbelleğe yeni komut ekler, limit aşılırsa en eskiyi siler."""

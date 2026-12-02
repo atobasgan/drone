@@ -123,12 +123,15 @@ class ParserNode(Node):
         self.onbellek_boyutu = int(p('onbellek_boyutu', 256).value)
         self.llm_url = p('llm_url', 'http://127.0.0.1:8080').value
         is_kuyrugu_boyutu = int(p('is_kuyrugu_boyutu', 4).value)
+        # Boş -> ros2_ws/src/mission_executor/config/yerler.json (executor ile aynı dosya olmalı)
+        yer_dosyasi = str(p('yer_dosyasi', '').value) or None
 
         # 2. Komut Çözücü Motorunu Başlat
         self.cozucu = KomutCozucu(
             llm_aktif=self.llm_aktif,
             hizli_yol_aktif=self.hizli_yol_aktif,
-            onbellek_boyutu=self.onbellek_boyutu
+            onbellek_boyutu=self.onbellek_boyutu,
+            yer_dosyasi=yer_dosyasi
         )
 
         # 3. Yayıncılar (Publishers)

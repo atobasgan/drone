@@ -31,10 +31,12 @@ Bu sürümde düzeltilenler:
 """
 
 import math
+import os
 from collections import deque
 from typing import Optional, Tuple
 
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 
 from drone_interfaces.msg import CommandList, DroneCommand, Feedback
@@ -43,8 +45,18 @@ from mission_executor.px4_interface import (
     NAV_AUTO_LAND, NAV_AUTO_PRECLAND, NAV_AUTO_RTL, NAV_DESCEND, PX4Interface,
 )
 from mission_executor.safety import (
-    AracDurumu, DroneSafetyValidator, Hedef, Poz, Reddedildi,
+    AracDurumu, DroneSafetyValidator, Hedef, Poz, Reddedildi, en_yakin_yer,
 )
+from mission_executor.yer_rehberi import yerleri_yukle
+
+
+def _varsayilan_yer_dosyasi() -> str:
+    """Kurulu paketteki config/yerler.json (colcon install/share/mission_executor/config)."""
+    try:
+        from ament_index_python.packages import get_package_share_directory
+        return os.path.join(get_package_share_directory('mission_executor'), 'config', 'yerler.json')
+    except Exception:
+        return ''
 
 BEKLEMEDE = "BEKLEMEDE"
 KALKIYOR = "KALKIYOR"
@@ -73,6 +85,16 @@ class MissionExecutorNode(Node):
         self.MOD_ISTEK_ARALIGI = 1.0          # arm / mod komutu yeniden deneme aralığı (sn)
         self.MOD_MAX_DENEME = int(p('mod_max_deneme', 5).value)
         self.OFFBOARD_TOLERANS_S = 2.0        # offboard istendikten sonra geçiş için süre
+
+        # 0. Çevrimdışı yer rehberi (yakin_yere_git adayları). Hatalı dosya düğümü açmaz.
+        yer_dosyasi = str(p('yer_dosyasi', _varsayilan_yer_dosyasi()).value)
+        if yer_dosyasi and os.path.isfile(yer_dosyasi):
+            self.yerler = tuple(yerleri_yukle(yer_dosyasi))
+            self.get_logger().info(f"Yer rehberi: {len(self.yerler)} kayıt ({yer_dosyasi})")
+        else:
+            self.yerler = ()
+            self.get_logger().warning(
+                f"Yer rehberi bulunamadı ('{yer_dosyasi}'); 'yakin_yere_git' komutları reddedilecek.")
 
         # 1. PX4 Arayüzü
         self.px4 = PX4Interface(
@@ -136,6 +158,7 @@ class MissionExecutorNode(Node):
             batarya=self.px4.batarya_orani,
             ref_latlon=self.px4.ref_latlon,
             hiz=self.varsayilan_hiz,
+            yerler=self.yerler,
         )
 
     def _offboard_iste(self):
@@ -181,19 +204,31 @@ class MissionExecutorNode(Node):
         if not msg.adimlar:
             return
 
-        # 1. PX4 verisi yoksa / bayatsa hiçbir komut kabul edilmez.
+        # 1. HIZLI BYPASS: 'dur' her şeyin önüne geçer — telemetri bayat olsa BİLE.
+        # (Eskiden önce telemetri kontrol ediliyordu: telemetri kopunca 'dur' REDDEDİLİYOR,
+        # telefon "ACİL DUR BAŞARISIZ" gösteriyordu.)
+        if any(a.komut.lower().strip() == 'dur' for a in msg.adimlar):
+            self.get_logger().warning("🛑 ACİL DURDURMA ALINDI! Kuyruk iptal ediliyor, havada asılı kalınıyor.")
+            if self.px4.hazir:
+                self._iptal()
+                self._feedback_yayinla("ACIL_DURDURULDU", "Acil durdurma tetiklendi. Drone sabitlendi.")
+            else:
+                # Konum bilinmiyor: hedefi bayat konuma çekme; yalnızca görevi bırak.
+                # PX4 son hedef setpoint'inde kalır (setpoint akışı döngüde sürer).
+                self.komut_kuyrugu.clear()
+                self.aktif = None
+                self.bekle_bitis = None
+                self._hizi_sifirla()
+                self._feedback_yayinla(
+                    "ACIL_DURDURULDU", "Görev kuyruğu temizlendi (PX4 telemetrisi yok: son hedefte kalınıyor).")
+            return
+
+        # 2. PX4 verisi yoksa / bayatsa başka hiçbir komut kabul edilmez.
         if not self.px4.hazir:
             sebep = ("PX4 konum verisi yok ya da bayat "
                      f"(son veri {self.px4.telemetri_yasi_s:.1f} sn önce); komut uygulanamaz")
             self.get_logger().error(f"❌ {sebep}")
             self._feedback_yayinla("REDDEDILDI", sebep)
-            return
-
-        # 2. HIZLI BYPASS: 'dur' her şeyin önüne geçer.
-        if any(a.komut.lower().strip() == 'dur' for a in msg.adimlar):
-            self.get_logger().warning("🛑 ACİL DURDURMA ALINDI! Kuyruk iptal ediliyor, havada asılı kalınıyor.")
-            self._iptal()
-            self._feedback_yayinla("ACIL_DURDURULDU", "Acil durdurma tetiklendi. Drone sabitlendi.")
             return
 
         # 3. GÜVENLİK: listeyi baştan sona simüle ederek kontrol et.
@@ -251,8 +286,9 @@ class MissionExecutorNode(Node):
         self.hedefe_varis_ani = None
 
         # Durum değişmiş olabilir (rüzgâr, pilot, önceki adım): güncel duruma göre yeniden kontrol.
+        baslangic_durumu = self._arac_durumu()
         try:
-            hedef = DroneSafetyValidator.kontrol_et(cmd, self._arac_durumu())
+            hedef = DroneSafetyValidator.kontrol_et(cmd, baslangic_durumu)
         except Reddedildi as e:
             self.get_logger().error(f"❌ Adım başlatılamadı ('{komut_tipi}'): {e}")
             self._feedback_yayinla("REDDEDILDI", f"'{komut_tipi}' başlatılamadı: {e}")
@@ -298,7 +334,7 @@ class MissionExecutorNode(Node):
                 self._hedefe_git(hedef.poz)
                 if not self.px4.offboardda:
                     self._offboard_iste()     # örn. RTL/LAND'den sonra yeniden kontrolü al
-                self._feedback_yayinla(YURUTULUYOR, self._aciklama(cmd, hedef))
+                self._feedback_yayinla(YURUTULUYOR, self._aciklama(cmd, hedef, baslangic_durumu))
             return True
 
         if hedef.tip == 'bekle':
@@ -319,14 +355,21 @@ class MissionExecutorNode(Node):
 
         return False
 
-    def _aciklama(self, cmd: DroneCommand, hedef: Hedef) -> str:
+    def _aciklama(self, cmd: DroneCommand, hedef: Hedef, durum: AracDurumu) -> str:
         k = cmd.komut.lower().strip()
         if k == 'don':
             return f"{DroneSafetyValidator.don_acisi(cmd):+.0f} derece dönülüyor."
         if k == 'git_koordinat':
             return f"GPS ({cmd.enlem}, {cmd.boylam}) koordinatına gidiliyor."
+        if k == 'yakin_yere_git':
+            # Hedef zaten doğrulandı; aynı seçimi (aynı başlangıç durumu) yalnızca adını söylemek için tekrarla.
+            try:
+                yer, _, _, d = en_yakin_yer(cmd.tur.lower().strip(), durum)
+                return f"En yakın {cmd.tur}: {yer.ad} (~{d:.0f} m) — gidiliyor."
+            except Reddedildi:
+                return f"En yakın {cmd.tur} konumuna gidiliyor."
         if k == 'git_yon':
-            return f"{cmd.yon} yönünde {DroneSafetyValidator.git_yon_mesafesi(cmd, self._arac_durumu()):.1f} m ilerleniyor."
+            return f"{cmd.yon} yönünde {DroneSafetyValidator.git_yon_mesafesi(cmd, durum):.1f} m ilerleniyor."
         return f"'{k}': hedef irtifa {hedef.poz.irtifa:.1f} m."
 
     def _mod_komutu_gonder(self):
@@ -502,8 +545,11 @@ def main(args=None):
     node = MissionExecutorNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         node.get_logger().info("MissionExecutor klavyeden durduruldu.")
+    except Exception:
+        if rclpy.ok():   # Ctrl+C sonrası (launch) bağlam kapanınca gelen hata normaldir
+            raise
     finally:
         node.destroy_node()
         if rclpy.ok():
