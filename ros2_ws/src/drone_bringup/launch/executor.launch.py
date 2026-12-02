@@ -18,7 +18,7 @@ def generate_launch_description():
         DeclareLaunchArgument('guvenlik', default_value=os.path.join(config, 'guvenlik.yaml')),
         Node(
             package='mission_executor',
-            executable='executor',
+            executable='executor_node',
             name='mission_executor',
             parameters=[LaunchConfiguration('guvenlik')],
             output='screen',

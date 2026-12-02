@@ -45,7 +45,7 @@ class ParserNode(Node):
                 url=url,
                 model=p('llm_model', 'yerel').value,
                 zaman_asimi=float(p('llm_zaman_asimi_s', 5.0).value),
-                max_tokens=int(p('llm_max_tokens', 64).value),
+                max_tokens=int(p('llm_max_tokens', 128).value),
                 sistem_prompt=KISA_SISTEM_PROMPT if kisa_prompt else SISTEM_PROMPT,
             )
         self.llm = llm
@@ -105,7 +105,7 @@ class ParserNode(Node):
             self.get_logger().info(
                 f'"{ham}" -> komut yok [{cozum.kaynak}] {cozum.hata} ({cozum.sure_ms:.1f} ms)')
             self.feedback_pub.publish(Feedback(
-                durum='REDDEDILDI', mesaj=f'anlamadım: "{cozum.metin}" ({cozum.hata})'))
+                durum='reddedildi', mesaj=f'anlamadım: "{cozum.metin}" ({cozum.hata})'))
             return
 
         cikti = CommandList()

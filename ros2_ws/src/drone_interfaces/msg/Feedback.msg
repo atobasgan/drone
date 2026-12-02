@@ -1,4 +1,4 @@
-# Durum ve Geri Bildirim Mesaji
-string durum          # BEKLEMEDE, KALKIYOR, HAVADA, YURUTULUYOR, INIYOR, EVE_DONUYOR, REDDEDILDI, ACIL_DURDURULDU, HATA
-string mesaj          # Kullaniciya veya loga iletilecek metin (ornegin: "20 metreye yukseliyorum")
-
+# mission_executor -> TTS / panel.
+# durum: kabul | yurutuyor | tamamlandi | reddedildi | hata | bilgi
+string durum
+string mesaj

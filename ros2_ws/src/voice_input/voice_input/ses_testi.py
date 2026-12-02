@@ -29,7 +29,7 @@ from std_msgs.msg import String
 
 from .etiketler import etiketleri_oku, karsilastir, varsayilan_klasor, yuzdelik
 
-ALANLAR = ('komut', 'metre', 'derece', 'yon', 'enlem', 'boylam', 'tur', 'saniye', 'hiz')
+ALANLAR = ('komut', 'metre', 'derece', 'yon', 'enlem', 'boylam', 'tur', 'saniye', 'mps')
 
 
 class SesTesti(Node):
@@ -78,7 +78,7 @@ class SesTesti(Node):
     def _fb_cb(self, m):
         # parser'in "anlamadım" reddi = komut uretilmedi
         with self._kilit:
-            if self._bekleyen and self._stt is not None and m.durum == 'REDDEDILDI' \
+            if self._bekleyen and self._stt is not None and m.durum == 'reddedildi' \
                     and m.mesaj.startswith('anlamadım'):
                 self._bitir([])
 

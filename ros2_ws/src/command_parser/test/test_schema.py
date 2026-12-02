@@ -44,7 +44,7 @@ def test_msg_alanlarindan_tersi():
     for adim in ({'komut': 'kalk', 'irtifa_m': 20.0}, {'komut': 'kalk'},
                  {'komut': 'git_yon', 'yon': 'kuzey', 'metre': 50.0},
                  {'komut': 'don', 'yon': 'sag', 'derece': 90.0}, {'komut': 'dur'}):
-        msg = dict.fromkeys(('metre', 'derece', 'saniye', 'hiz', 'enlem', 'boylam'), 0.0)
+        msg = dict.fromkeys(('metre', 'derece', 'saniye', 'mps', 'enlem', 'boylam'), 0.0)
         msg.update(yon='', tur='')
         msg.update(msg_alanlarina(adim))
         assert msg_alanlarindan(msg) == adim

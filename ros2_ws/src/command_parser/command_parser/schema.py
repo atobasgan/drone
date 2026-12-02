@@ -120,12 +120,10 @@ def bilinmiyor_mu(adimlar):
 
 
 def msg_alanlarina(adim):
-    """Sema bicimindeki adimi DroneCommand alanlarina cevirir (irtifa_m -> metre, mps -> hiz)."""
+    """Sema bicimindeki adimi DroneCommand alanlarina cevirir (irtifa_m -> metre)."""
     alanlar = dict(adim)
     if 'irtifa_m' in alanlar:
         alanlar['metre'] = alanlar.pop('irtifa_m')
-    if 'mps' in alanlar:
-        alanlar['hiz'] = alanlar.pop('mps')     # DroneCommand'da alan adi 'hiz'
     return alanlar
 
 
@@ -140,7 +138,7 @@ def msg_alanlarindan(alanlar):
     zorunlu, istege_bagli = KOMUTLAR[ad]
     adim = {'komut': ad}
     for alan in zorunlu + istege_bagli:
-        deger = alanlar.get({'irtifa_m': 'metre', 'mps': 'hiz'}.get(alan, alan))
+        deger = alanlar.get('metre' if alan == 'irtifa_m' else alan)
         if alan in istege_bagli and not deger:
             continue
         adim[alan] = float(deger) if ALANLAR[alan]['type'] == 'number' else deger
