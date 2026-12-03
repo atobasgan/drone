@@ -1,205 +1,130 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-harita_node.py: Harita komutlarını koordinata çeviren ara düğüm.
+"""harita_node: parser ile yurutucu arasinda harita komutlarini cozer (Faz 5).
 
     parser ──/drone/command──> harita_node ──/drone/command_harita──> mission_executor
-                                   │  yere_git {ad} / yakin_yere_git {tur}
-                                   │      -> [irtifaya_cik 30] + git_koordinat {enlem, boylam}
-                                   └──/drone/feedback (BILGI / REDDEDILDI / HATA)
+                                   │ yakin_yere_git / yere_git -> harita servisi (OSM | Google)
+                                   │ -> [irtifaya_cik seyir] + git_koordinat
+                                   └ diger komutlar beklemeden, AYNEN gecer
 
-- Harita komutu olmayan listeler BEKLEMEDEN aynen iletilir (önünde bekleyen harita işi
-  yoksa). Varsa sıraları bozulmasın diye onun arkasında kuyruğa girer.
-- Ağ sorgusu (OSM/Google, saniyeler sürebilir) tek bir işçi thread'inde yapılır;
-  ROS callback'leri hiç bloklanmaz.
-- 'dur' her şeyin önüne geçer: anında iletilir, bekleyen harita işleri iptal edilir
-  (iptal nesli). Sorgu sürerken 'dur' gelirse sonucu YAYINLANMAZ.
-- Drone konumu: PX4 VehicleLocalPosition (x, y) + referans noktası (ref_lat/ref_lon)
-  -> enlem/boylam. Konum yoksa/bayatsa varsayılan konum kullanılır ve kullanıcı uyarılır.
-
-Executor'ı bu düğümün arkasına almak için: ros2 launch map_tools harita_bringup.launch.py
+Yurutucunun kodu degismez: harita.launch.py onun girisini /drone/command_harita'ya baglar.
+Kurallar:
+  - "dur" ve /drone/emergency_stop HIC beklemez; bekleyen harita aramalarini iptal eder
+    (arama 3 sn surerken "dur" denirse, gec gelen sonuc yurutulmez: nesil sayaci).
+  - Siralama korunur: harita aramasi surerken gelen yeni komut onu sollamaz, arkasinda bekler.
+  - Ag islemi ayri bir thread'de: ROS callback'leri bloklanmaz.
 """
-
 import queue
 import threading
-from typing import Any, Dict, List
-
-import rclpy
-from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
 from drone_interfaces.msg import CommandList, DroneCommand, Feedback
-from px4_msgs.msg import VehicleLocalPosition
+from mission_executor.geo import ned_to_enlem_boylam
+from mission_executor.px4_interface import PX4Arayuz
+import rclpy
+from rclpy.node import Node
+from std_msgs.msg import Empty
 
-from mission_executor.safety import ned_to_enlem_boylam
-from map_tools.fabrika import saglayici_olustur
-from map_tools.yer_cozucu import Konum, YerCozucu
-
-# DroneCommand alanları (sözlük <-> mesaj dönüşümü)
-METIN_ALANLARI = ('komut', 'yon', 'tur', 'ad')
-SAYI_ALANLARI = ('metre', 'derece', 'enlem', 'boylam', 'saniye', 'hiz')
-
-
-def msg_to_adim(cmd: DroneCommand) -> Dict[str, Any]:
-    adim: Dict[str, Any] = {}
-    for a in METIN_ALANLARI:
-        v = str(getattr(cmd, a, '') or '').strip()
-        if v:
-            adim[a] = v.lower() if a == 'komut' else v
-    for a in SAYI_ALANLARI:
-        v = float(getattr(cmd, a, 0.0) or 0.0)
-        if v:
-            adim[a] = v
-    return adim
-
-
-def adim_to_msg(adim: Dict[str, Any]) -> DroneCommand:
-    cmd = DroneCommand()
-    for a, v in adim.items():
-        if a in METIN_ALANLARI:
-            setattr(cmd, a, str(v))
-        elif a in SAYI_ALANLARI:
-            setattr(cmd, a, float(v))
-    return cmd
-
-
-def dur_mu(msg: CommandList) -> bool:
-    return any(a.komut.lower().strip() == 'dur' for a in msg.adimlar)
+from .donustur import dur_mu, msg_to_adim, yeni_liste
+from .fabrika import saglayici_olustur
+from .yer_cozucu import Konum, YerCozucu
 
 
 class HaritaNode(Node):
 
-    def __init__(self):
+    def __init__(self, saglayici=None, thread=True):
         super().__init__('harita_node')
         p = self.declare_parameter
-        saglayici_adi = str(p('saglayici', 'osm').value)
-        zaman_asimi = float(p('zaman_asimi_s', 8.0).value)
-        onbellek_s = float(p('onbellek_s', 600.0).value)
-        yer_dosyasi = str(p('yer_dosyasi', '').value) or None
-        self.varsayilan = (float(p('varsayilan_enlem', 39.9120).value),
-                           float(p('varsayilan_boylam', 32.8080).value))
-        self.konum_zaman_asimi_s = float(p('konum_zaman_asimi_s', 1.0).value)
-        giris = str(p('giris_topic', '/drone/command').value)
-        cikis = str(p('cikis_topic', '/drone/command_harita').value)
-
-        # Sağlayıcı kurulamazsa (bilinmeyen ad, Google anahtarı yok) düğüm AÇILMAZ.
+        saglayici = saglayici or saglayici_olustur(
+            p('saglayici', 'osm').value, float(p('zaman_asimi_s', 8.0).value), float(p('onbellek_s', 600.0).value))
         self.cozucu = YerCozucu(
-            saglayici_olustur(saglayici_adi, zaman_asimi, onbellek_s, yer_dosyasi),
+            saglayici,
             arama_yaricapi_m=float(p('arama_yaricapi_m', 3000.0).value),
-            en_uzak_m=float(p('en_uzak_m', 300.0).value),
+            en_uzak_m=float(p('en_uzak_m', 1000.0).value),
             seyir_irtifasi_m=float(p('seyir_irtifasi_m', 30.0).value),
             git_koordinata_seyir=bool(p('git_koordinata_seyir', True).value),
         )
+        self.varsayilan = (float(p('varsayilan_enlem', 39.9208).value), float(p('varsayilan_boylam', 32.8541).value))
+        # Yalnizca konum OKUR (PX4Arayuz'un komut yayinlarini hic kullanmaz).
+        self.px4 = PX4Arayuz(self, p('px4_on_ek', '/fmu').value)
 
-        self.pub_cikis = self.create_publisher(CommandList, cikis, 10)
-        self.pub_feedback = self.create_publisher(Feedback, '/drone/feedback', 10)
-        self.create_subscription(CommandList, giris, self._komut_cb, 10)
-
-        qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
-                         durability=DurabilityPolicy.TRANSIENT_LOCAL,
-                         history=HistoryPolicy.KEEP_LAST, depth=1)
-        for ek in ('', '_v1'):
-            self.create_subscription(VehicleLocalPosition, f'/fmu/out/vehicle_local_position{ek}',
-                                     self._konum_cb, qos)
-        self._son_konum = None          # (VehicleLocalPosition, alındığı an [ns])
+        self.cikis = self.create_publisher(CommandList, p('cikis_topic', '/drone/command_harita').value, 10)
+        self.feedback_pub = self.create_publisher(Feedback, '/drone/feedback', 10)
+        self.create_subscription(CommandList, p('giris_topic', '/drone/command').value, self._komut_cb, 10)
+        self.create_subscription(Empty, '/drone/emergency_stop', self._acil_cb, 10)
 
         self._kilit = threading.Lock()
-        self._nesil = 0
-        self._bekleyen = 0
-        self._is_kuyrugu: 'queue.Queue' = queue.Queue()
-        threading.Thread(target=self._isci, daemon=True).start()
+        self._kuyruk = queue.Queue()
+        self._bekleyen = 0           # kuyrukta ya da islenmekte olan liste sayisi
+        self._nesil = 0              # her dur / ACIL DUR'da artar
+        if thread:
+            threading.Thread(target=self._isci, daemon=True).start()
+        self.get_logger().info(f'harita_node hazır: sağlayıcı {self.cozucu.saglayici.ad}, '
+                               f'seyir {self.cozucu.seyir_irtifasi_m:g} m, en uzak {self.cozucu.en_uzak_m:g} m')
 
-        self.get_logger().info(
-            f"harita_node hazır: sağlayıcı='{self.cozucu.saglayici.ad}', {giris} -> {cikis}")
-
-    # ------------------------------------------------------------------ yardımcılar
-    def _feedback(self, durum: str, mesaj: str):
-        fb = Feedback()
-        fb.durum, fb.mesaj = durum, mesaj
-        self.pub_feedback.publish(fb)
-
-    def _konum_cb(self, msg: VehicleLocalPosition):
-        self._son_konum = (msg, self.get_clock().now().nanoseconds)
-
-    def konum(self) -> Konum:
-        son = self._son_konum
-        if son is not None:
-            msg, an = son
-            taze = (self.get_clock().now().nanoseconds - an) / 1e9 <= self.konum_zaman_asimi_s
-            if taze and msg.xy_valid and msg.xy_global:
-                lat, lon = ned_to_enlem_boylam(msg.x, msg.y, msg.ref_lat, msg.ref_lon)
-                return Konum(lat, lon, float(-msg.z) if msg.z_valid else None, gps=True)
-        return Konum(*self.varsayilan, irtifa_m=None, gps=False)
-
-    @staticmethod
-    def yeni_liste(eski: CommandList, adimlar: List[Dict[str, Any]]) -> CommandList:
-        yeni = CommandList()
-        yeni.t_konusma_bitti, yeni.t_stt_bitti = eski.t_konusma_bitti, eski.t_stt_bitti
-        yeni.t_metin_geldi, yeni.t_komut_hazir = eski.t_metin_geldi, eski.t_komut_hazir
-        yeni.kuyruga_ekle, yeni.metin = eski.kuyruga_ekle, eski.metin
-        yeni.kaynak, yeni.ses_kaynagi = eski.kaynak, eski.ses_kaynagi
-        yeni.adimlar = [adim_to_msg(a) for a in adimlar]
-        return yeni
-
-    # ------------------------------------------------------------------ akış
-    def _komut_cb(self, msg: CommandList):
-        if dur_mu(msg):
-            with self._kilit:
-                self._nesil += 1
-                iptal = self._bekleyen
-                while not self._is_kuyrugu.empty():
-                    try:
-                        self._is_kuyrugu.get_nowait()
-                    except queue.Empty:
-                        break
-            self.pub_cikis.publish(msg)          # önce dur, sonra açıklama
-            if iptal:
-                self._feedback("REDDEDILDI", f"dur geldi: bekleyen {iptal} harita komutu iptal edildi")
+    # ------------------------------------------------------------------ giris
+    def _komut_cb(self, msg):
+        if dur_mu(msg):                              # dur beklemez, bekleyenleri iptal eder
+            self._iptal_et('dur geldi')
+            self.cikis.publish(msg)
             return
-
         adimlar = [msg_to_adim(a) for a in msg.adimlar]
         with self._kilit:
             if self._bekleyen == 0 and not self.cozucu.gerekli_mi(adimlar):
-                self.pub_cikis.publish(msg)      # harita işi yok: gecikmesiz geçiş
+                self.cikis.publish(msg)              # harita isi yok: gecikme eklenmez
                 return
             self._bekleyen += 1
-            self._is_kuyrugu.put((self._nesil, msg, adimlar))
+            self._kuyruk.put((self._nesil, msg, adimlar))
 
+    def _acil_cb(self, _msg):
+        self._iptal_et('ACİL DUR')
+
+    def _iptal_et(self, sebep):
+        with self._kilit:
+            self._nesil += 1
+            atilan = 0
+            while not self._kuyruk.empty():
+                self._kuyruk.get_nowait()
+                self._bekleyen -= 1
+                atilan += 1
+        if atilan:
+            self._geri_bildir('reddedildi', f'{sebep}: bekleyen {atilan} harita komutu iptal edildi')
+
+    # ------------------------------------------------------------------ isleme
     def _isci(self):
         while True:
-            nesil, msg, adimlar = self._is_kuyrugu.get()
-            try:
-                self.isle(nesil, msg, adimlar)
-            except Exception as e:  # noqa: BLE001 - düğüm asla ölmemeli
-                self.get_logger().error(f"harita komutu işlenemedi: {e}")
-                self._feedback("HATA", f"harita komutu işlenemedi: {e}")
-            finally:
-                with self._kilit:
-                    self._bekleyen = max(0, self._bekleyen - 1)
+            self.isle(*self._kuyruk.get())
 
-    def isle(self, nesil: int, msg: CommandList, adimlar: List[Dict[str, Any]]):
-        if not self.cozucu.gerekli_mi(adimlar):
-            sonuc_adimlari, mesajlar = adimlar, []
-        else:
-            cozum = self.cozucu.coz(adimlar, self.konum())
-            if not cozum.basarili:
-                with self._kilit:
-                    if nesil != self._nesil:
-                        return
-                self.get_logger().warning(f"❌ '{msg.metin}': {cozum.hata}")
-                self._feedback("REDDEDILDI", cozum.hata)
-                return
-            sonuc_adimlari, mesajlar = cozum.adimlar, cozum.mesajlar
+    def isle(self, nesil, msg, adimlar):
+        """Kuyruktaki bir listeyi cozer ve yayinlar (testlerde dogrudan cagrilir)."""
+        try:
+            sonuc = self.cozucu.coz(adimlar, self.konum()) if self.cozucu.gerekli_mi(adimlar) else None
+            with self._kilit:
+                if nesil != self._nesil:             # arama surerken dur geldi: sonucu at
+                    self._geri_bildir('reddedildi', f'"{msg.metin}" dur geldiği için iptal edildi')
+                    return
+                if sonuc is not None and not sonuc.basarili:
+                    self._geri_bildir('reddedildi', sonuc.hata)
+                    return
+                for mesaj in (sonuc.mesajlar if sonuc else []):
+                    self._geri_bildir('bilgi', mesaj)
+                self.cikis.publish(yeni_liste(msg, sonuc.adimlar, CommandList, DroneCommand) if sonuc else msg)
+        except Exception as e:                      # node asla cokmemeli
+            self.get_logger().error(f'harita komutu işlenemedi: {e}')
+            self._geri_bildir('hata', f'harita komutu işlenemedi: {e}')
+        finally:
+            with self._kilit:
+                self._bekleyen -= 1
 
-        with self._kilit:
-            if nesil != self._nesil:
-                self._feedback("REDDEDILDI", f"'{msg.metin}' dur geldiği için iptal edildi")
-                return
-            for m in mesajlar:
-                self.get_logger().info(f"📍 {m}")
-                self._feedback("BILGI", m)
-            self.pub_cikis.publish(self.yeni_liste(msg, sonuc_adimlari))
+    def konum(self):
+        """Drone'un enlem/boylam/irtifasi; yurutucuyle ayni cerceve (yerel NED + PX4 referansi)."""
+        if self.px4.hazir and self.px4.ref_latlon:
+            poz = self.px4.poz()
+            enlem, boylam = ned_to_enlem_boylam(poz.x, poz.y, *self.px4.ref_latlon)
+            return Konum(enlem, boylam, irtifa_m=poz.irtifa)
+        irtifa = self.px4.poz().irtifa if self.px4.hazir else None
+        return Konum(*self.varsayilan, irtifa_m=irtifa, gps=False)
+
+    def _geri_bildir(self, durum, mesaj):
+        self.feedback_pub.publish(Feedback(durum=durum, mesaj=mesaj))
+        self.get_logger().info(f'[{durum}] {mesaj}')
 
 
 def main(args=None):
@@ -207,11 +132,8 @@ def main(args=None):
     node = HaritaNode()
     try:
         rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
+    except KeyboardInterrupt:
         pass
-    except Exception:
-        if rclpy.ok():   # Ctrl+C sonrası bağlam kapanınca gelen hata normaldir
-            raise
     finally:
         node.destroy_node()
         if rclpy.ok():

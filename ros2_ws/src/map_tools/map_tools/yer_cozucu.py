@@ -1,25 +1,20 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-yer_cozucu.py: Harita komutlarını (yere_git, yakin_yere_git) git_koordinat'a çevirir.
-ROS'tan bağımsızdır (birim testi kolay).
+"""Harita komutlarini yurutucunun bildigi adimlara cevirir (ROS'tan bagimsiz, Gorev 5.1 - 5.4).
 
-  yere_git {ad}         -> saglayici.ara(ad, drone konumu, yarıçap)       -> git_koordinat
-  yakin_yere_git {tur}  -> saglayici.en_yakin(tur, drone konumu, yarıçap) -> git_koordinat
+    yakin_yere_git {tur}  ┐                       ┌ irtifaya_cik {seyir}   (alcaktaysa, 5.1)
+    yere_git {ad}         ┴─> harita servisi ─>   └ git_koordinat {enlem, boylam}
 
+Yurutucu (mission_executor) hic degismez: o yalnizca git_koordinat'i gorur.
 Kurallar:
-- Bulunamadı / servis hatası / en_uzak_m'den uzak -> TÜM liste reddedilir (drone kıpırdamaz).
-- Seyir irtifası: git_koordinat'tan önce irtifa seyir_irtifasi_m'nin altındaysa araya
-  'irtifaya_cik' eklenir (alçakta yatay uçuşla engele çarpmamak için).
-- Kendiliğinden kalkış YOK: drone yerdeyse executor 'önce kalkış' diye reddeder.
-- Son söz güvenlik katmanındadır (executor geofence'i vb. yine kontrol eder).
+  - Yer bulunamazsa ya da en_uzak_m'den uzaksa HIC adim uretilmez, sebep bildirilir.
+    (Bir adimi yapip digerini yapmamak, yarim kalmis bir gorev demektir.)
+  - Gorev 5.1 "once guvenli seyir irtifasina cik, sonra yatay git": drone seyir irtifasinin
+    altindaysa (ya da irtifa bilinmiyorsa) git_koordinat'in onune irtifaya_cik eklenir.
+  - Ortuk kalkis YOK: drone yerdeyse yurutucu "once kalkis yapmalıyım" diye reddeder.
 """
-
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
 
-from map_tools.turler import tur_bilgisi
-from map_tools.yer import HaritaHatasi, YerSaglayici
+from .turler import tur_bilgisi
+from .yer import HaritaHatasi
 
 HARITA_KOMUTLARI = ('yakin_yere_git', 'yere_git')
 
@@ -28,104 +23,103 @@ HARITA_KOMUTLARI = ('yakin_yere_git', 'yere_git')
 class Konum:
     enlem: float
     boylam: float
-    irtifa_m: Optional[float] = None    # kalkış noktasına göre; bilinmiyorsa None
-    gps: bool = True                    # False: varsayılan konum kullanıldı
+    irtifa_m: float = None      # yerden; None = bilinmiyor
+    gps: bool = True            # False: GPS yok, varsayilan (kalkis) konum kullanildi
 
 
 @dataclass
 class Cozum:
-    adimlar: Optional[List[Dict[str, Any]]] = None
-    mesajlar: List[str] = field(default_factory=list)
+    adimlar: list = None        # None = reddedildi
+    mesajlar: list = field(default_factory=list)
     hata: str = ''
 
     @property
-    def basarili(self) -> bool:
+    def basarili(self):
         return self.adimlar is not None
 
 
-def mesafe_yaz(m: float) -> str:
-    return f"{m / 1000:.1f} km" if m >= 1000 else f"{m:.0f} m"
+def mesafe_yaz(metre):
+    return f'{metre / 1000:.1f} km' if metre >= 1000 else f'{metre:.0f} m'
 
 
-def _irtifa_sonrasi(adim: Dict[str, Any], irtifa: Optional[float]) -> Optional[float]:
-    k, metre = adim.get('komut'), float(adim.get('metre', 0.0) or 0.0)
+def harita_adimi_var_mi(adimlar):
+    return any(a['komut'] in HARITA_KOMUTLARI for a in adimlar)
+
+
+def irtifa_sonrasi(adim, irtifa):
+    """Bir adimdan sonra drone'un irtifasi (biliniyorsa). Seyir karari icin."""
+    k = adim['komut']
     if k == 'irtifaya_cik':
-        return metre
-    if k == 'yuksel':
-        return None if irtifa is None else irtifa + metre
-    if k == 'alcal':
-        return None if irtifa is None else irtifa - metre
+        return adim['metre']
+    if k == 'yuksel' and irtifa is not None:
+        return irtifa + adim['metre']
+    if k == 'alcal' and irtifa is not None:
+        return max(0.0, irtifa - adim['metre'])
     if k == 'in':
         return 0.0
     if k == 'kalk':
-        return metre or None
-    if k == 'git_koordinat' and metre > 0.0:
-        return metre
+        return adim.get('irtifa_m') or None      # varsayilan kalkis irtifasini yurutucu bilir
+    if k == 'git_koordinat' and adim.get('irtifa_m'):
+        return adim['irtifa_m']
     return irtifa
 
 
 class YerCozucu:
 
-    def __init__(self, saglayici: YerSaglayici, arama_yaricapi_m: float = 3000.0,
-                 en_uzak_m: float = 300.0, seyir_irtifasi_m: float = 30.0,
-                 git_koordinata_seyir: bool = True):
+    def __init__(self, saglayici, arama_yaricapi_m=3000.0, en_uzak_m=1000.0, seyir_irtifasi_m=30.0,
+                 git_koordinata_seyir=True):
         self.saglayici = saglayici
         self.arama_yaricapi_m = arama_yaricapi_m
         self.en_uzak_m = en_uzak_m
         self.seyir_irtifasi_m = seyir_irtifasi_m
-        self.git_koordinata_seyir = git_koordinata_seyir
+        self.git_koordinata_seyir = git_koordinata_seyir     # LLM'in dogrudan urettigi git_koordinat
 
-    def gerekli_mi(self, adimlar: List[Dict[str, Any]]) -> bool:
-        """Bu liste çözücüden geçmeli mi? (yoksa olduğu gibi iletilir)"""
-        komutlar = {a.get('komut') for a in adimlar}
-        if komutlar & set(HARITA_KOMUTLARI):
+    def gerekli_mi(self, adimlar):
+        """Bu liste harita_node'da islenmeli mi? (Gerekmiyorsa komut beklemeden gecer.)"""
+        if harita_adimi_var_mi(adimlar):
             return True
-        return bool(self.seyir_irtifasi_m > 0 and self.git_koordinata_seyir and 'git_koordinat' in komutlar)
+        return self._seyir_acik and self.git_koordinata_seyir and \
+            any(a['komut'] == 'git_koordinat' for a in adimlar)
 
-    def _bul(self, adim, konum: Konum):
-        if adim['komut'] == 'yakin_yere_git':
-            tur = str(adim.get('tur', '')).strip().lower()
-            aranan = tur_bilgisi(tur)['ad']
-            return aranan, self.saglayici.en_yakin(tur, konum.enlem, konum.boylam, self.arama_yaricapi_m)
-        ad = str(adim.get('ad', '')).strip()
-        if len(ad) < 2:
-            raise HaritaHatasi("yer adı boş")
-        return ad, self.saglayici.ara(ad, konum.enlem, konum.boylam, self.arama_yaricapi_m)
+    @property
+    def _seyir_acik(self):
+        return self.seyir_irtifasi_m > 0
 
-    def coz(self, adimlar: List[Dict[str, Any]], konum: Konum) -> Cozum:
-        yeni: List[Dict[str, Any]] = []
-        mesajlar: List[str] = []
+    def coz(self, adimlar, konum):
+        yeni, mesajlar = [], []
         irtifa = konum.irtifa_m
-        harita_var = False
-
         for adim in adimlar:
-            adim = dict(adim)
-            haritadan = adim.get('komut') in HARITA_KOMUTLARI
+            haritadan = adim['komut'] in HARITA_KOMUTLARI
             if haritadan:
-                harita_var = True
                 try:
-                    aranan, yer = self._bul(adim, konum)
-                except (HaritaHatasi, KeyError) as e:
-                    return Cozum(hata=f"Harita: {e}".replace("'", ""))
+                    yer, aranan = self._bul(adim, konum)
+                except HaritaHatasi as e:
+                    return Cozum(mesajlar=mesajlar, hata=str(e))
                 if yer is None:
-                    return Cozum(hata=f"{mesafe_yaz(self.arama_yaricapi_m)} içinde '{aranan}' bulunamadı")
+                    return Cozum(mesajlar=mesajlar, hata=f'{mesafe_yaz(self.arama_yaricapi_m)} içinde '
+                                                         f'{aranan} bulunamadı')
                 if yer.mesafe_m > self.en_uzak_m:
-                    return Cozum(hata=(f"En yakın {aranan} ({yer.ad}) {mesafe_yaz(yer.mesafe_m)} uzakta; "
-                                       f"sınır {mesafe_yaz(self.en_uzak_m)}"))
-                mesajlar.append(f"{mesafe_yaz(yer.mesafe_m)} uzaktaki {yer.ad} ({yer.kaynak}) için yola çıkıyorum")
-                adim = {'komut': 'git_koordinat', 'enlem': yer.enlem, 'boylam': yer.boylam,
-                        **({'hiz': adim['hiz']} if adim.get('hiz') else {})}
-
-            if (adim.get('komut') == 'git_koordinat' and self.seyir_irtifasi_m > 0
-                    and (haritadan or self.git_koordinata_seyir)):
-                tirmanma = max(self.seyir_irtifasi_m, float(adim.get('metre', 0.0) or 0.0))
+                    return Cozum(mesajlar=mesajlar, hata=f'en yakın {aranan} ({yer.ad}) {mesafe_yaz(yer.mesafe_m)} '
+                                                         f'uzakta; sınır {mesafe_yaz(self.en_uzak_m)}')
+                mesajlar.append(f'{mesafe_yaz(yer.mesafe_m)} uzaktaki {yer.ad} için yola çıkıyorum')
+                adim = {'komut': 'git_koordinat', 'enlem': yer.enlem, 'boylam': yer.boylam}
+            if adim['komut'] == 'git_koordinat' and self._seyir_acik and \
+                    (haritadan or self.git_koordinata_seyir):
+                tirmanma = max(self.seyir_irtifasi_m, adim.get('irtifa_m') or 0.0)
                 if irtifa is None or irtifa < tirmanma - 0.5:
                     yeni.append({'komut': 'irtifaya_cik', 'metre': float(tirmanma)})
                     irtifa = tirmanma
-
             yeni.append(adim)
-            irtifa = _irtifa_sonrasi(adim, irtifa)
-
-        if harita_var and not konum.gps:
-            mesajlar.append("GPS yok: arama varsayılan konuma göre yapıldı")
+            irtifa = irtifa_sonrasi(adim, irtifa)
+        if not konum.gps and harita_adimi_var_mi(adimlar):
+            mesajlar.append('GPS yok: arama kalkış noktasına göre yapıldı')
         return Cozum(adimlar=yeni, mesajlar=mesajlar)
+
+    def _bul(self, adim, konum):
+        if adim['komut'] == 'yakin_yere_git':
+            aranan = tur_bilgisi(adim['tur'])['ad']
+            yer = self.saglayici.en_yakin(adim['tur'], konum.enlem, konum.boylam, self.arama_yaricapi_m)
+        else:
+            aranan = adim['ad']
+            yer = self.saglayici.ara(adim['ad'], konum.enlem, konum.boylam, self.arama_yaricapi_m)
+        return yer, aranan

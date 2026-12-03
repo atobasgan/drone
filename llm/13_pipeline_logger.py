@@ -90,8 +90,8 @@ class PipelineLogger(Node):
                 parca["derece"] = a.derece
             if a.saniye:
                 parca["saniye"] = a.saniye
-            if a.hiz:
-                parca["hiz"] = a.hiz
+            if a.mps:
+                parca["mps"] = a.mps
             if a.enlem or a.boylam:
                 parca["enlem"] = a.enlem
                 parca["boylam"] = a.boylam

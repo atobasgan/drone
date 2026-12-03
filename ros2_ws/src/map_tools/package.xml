@@ -3,17 +3,16 @@
 <package format="3">
   <name>map_tools</name>
   <version>0.1.0</version>
-  <description>Harita komutlari (yere_git, yakin_yere_git) icin yer cozucu: yerel tablo, OpenStreetMap, Google Places</description>
-  <maintainer email="lenovo@todo.todo">lenovo</maintainer>
-  <license>Apache-2.0</license>
+  <description>Faz 5: harita komutlari. harita_node (yakin_yere_git / yere_git -> git_koordinat) ve /map/find_nearest servisi. OSM (Overpass + Nominatim) ya da Google Places.</description>
+  <maintainer email="atobasgan33@gmail.com">atobasgan</maintainer>
+  <license>MIT</license>
 
   <exec_depend>rclpy</exec_depend>
-  <exec_depend>px4_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
   <exec_depend>drone_interfaces</exec_depend>
   <exec_depend>mission_executor</exec_depend>
-  <exec_depend>ament_index_python</exec_depend>
-  <exec_depend>launch</exec_depend>
-  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>command_parser</exec_depend>
+  <exec_depend>python3-requests</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
 

@@ -1,6 +1,3 @@
-import os
-from glob import glob
-
 from setuptools import find_packages, setup
 
 package_name = 'map_tools'
@@ -12,15 +9,14 @@ setup(
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        (os.path.join('share', package_name, 'launch'), glob('launch/*.launch.py')),
-        (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
     ],
-    install_requires=['setuptools'],
+    install_requires=['setuptools', 'requests'],
     zip_safe=True,
-    maintainer='lenovo',
-    maintainer_email='lenovo@todo.todo',
-    description='Harita komutlari icin yer cozucu (yerel / OSM / Google Places)',
-    license='Apache-2.0',
+    maintainer='atobasgan',
+    maintainer_email='atobasgan33@gmail.com',
+    description='Faz 5: harita komutlari (en yakin yer, isimle arama) - OSM ve Google Places.',
+    license='MIT',
+    tests_require=['pytest'],
     entry_points={
         'console_scripts': [
             'harita_node = map_tools.harita_node:main',

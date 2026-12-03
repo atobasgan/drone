@@ -1,40 +1,29 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-fabrika.py: 'saglayici' parametresinden sağlayıcı kurar.
-
-  'yerel'        -> yalnızca yerler.json (çevrimdışı; simülasyon)
-  'osm'          -> OpenStreetMap (Overpass + Nominatim)
-  'google'       -> Google Places (GOOGLE_MAPS_API_KEY)
-  'yerel,osm'    -> önce yerel tablo, bulunamazsa OSM (virgülle zincir)
-"""
-
-from typing import Optional
-
-from map_tools.onbellek import OnbellekliSaglayici
-from map_tools.saglayicilar import GoogleSaglayici, OSMSaglayici, YerelSaglayici, ZincirSaglayici
-from map_tools.yer import YerSaglayici
+"""Parametredeki ada gore saglayici olusturur: 'yerel' (cevrimdisi liste) | 'osm' (ucretsiz) |
+'google' (API anahtari). Virgulle zincir: 'yerel,osm' = once liste, bulunamazsa OSM.
+onbellek_s > 0 ise saglayici OnbellekliSaglayici ile sarilir (0: onbellek yok)."""
+from .onbellek import OnbellekliSaglayici
 
 
-def varsayilan_yer_dosyasi() -> str:
-    from ament_index_python.packages import get_package_share_directory
-    import os
-    return os.path.join(get_package_share_directory('mission_executor'), 'config', 'yerler.json')
+def _tek(ad, zaman_asimi):
+    if ad == 'yerel':
+        from .yerel import YerelSaglayici
+        return YerelSaglayici()
+    if ad == 'osm':
+        from .osm import OSMSaglayici
+        return OSMSaglayici(zaman_asimi=zaman_asimi)
+    if ad == 'google':
+        from .google_places import GooglePlacesSaglayici
+        return GooglePlacesSaglayici(zaman_asimi=zaman_asimi)
+    raise ValueError(f'bilinmeyen harita sağlayıcısı: {ad} (yerel | osm | google)')
 
 
-def saglayici_olustur(ad: str, zaman_asimi: float = 8.0, onbellek_s: float = 600.0,
-                      yer_dosyasi: Optional[str] = None) -> YerSaglayici:
-    parcalar = []
-    for parca in (p.strip().lower() for p in ad.split(',') if p.strip()):
-        if parca == 'yerel':
-            parcalar.append(YerelSaglayici(yer_dosyasi or varsayilan_yer_dosyasi()))
-        elif parca == 'osm':
-            parcalar.append(OSMSaglayici(zaman_asimi))
-        elif parca == 'google':
-            parcalar.append(GoogleSaglayici(zaman_asimi))
-        else:
-            raise ValueError(f"bilinmeyen harita sağlayıcısı: '{parca}' (yerel|osm|google)")
+def saglayici_olustur(ad, zaman_asimi=8.0, onbellek_s=600.0):
+    parcalar = [_tek(p.strip(), zaman_asimi) for p in ad.split(',') if p.strip()]
     if not parcalar:
-        raise ValueError("harita sağlayıcısı boş")
-    saglayici = parcalar[0] if len(parcalar) == 1 else ZincirSaglayici(parcalar)
+        raise ValueError('harita sağlayıcısı boş (yerel | osm | google)')
+    if len(parcalar) == 1:
+        saglayici = parcalar[0]
+    else:
+        from .yerel import ZincirSaglayici
+        saglayici = ZincirSaglayici(parcalar)
     return OnbellekliSaglayici(saglayici, onbellek_s) if onbellek_s > 0 else saglayici

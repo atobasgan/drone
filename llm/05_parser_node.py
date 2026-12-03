@@ -84,6 +84,8 @@ def adim_to_msg(adim: Dict[str, Any]) -> DroneCommand:
     """
     msg = DroneCommand()
     temiz_alanlar = msg_alanlarina(adim)
+    if temiz_alanlar.get('komut') == 'hiz_ayarla' and 'hiz' in temiz_alanlar:
+        temiz_alanlar['mps'] = temiz_alanlar.pop('hiz')   # DroneCommand.msg alanı: mps
     for alan, deger in temiz_alanlar.items():
         if hasattr(msg, alan):
             # Sayısal alanları float/int tipine güvenle dök
