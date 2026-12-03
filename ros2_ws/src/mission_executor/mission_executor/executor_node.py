@@ -29,6 +29,11 @@ HAVADA = 'HAVADA'
 YURUTUYOR = 'YURUTUYOR'
 INIYOR = 'INIYOR'
 
+# in / eve_don sirasinda PX4'un olmasi beklenen navigasyon durumlari (VehicleStatus.nav_state)
+BEKLENEN_MODLAR = {'in': {12, 18, 20}, 'eve_don': {5, 18, 20}}   # DESCEND, RTL, LAND, PRECLAND
+MOD_ARALIGI_S = 1.0
+OFFBOARD_TOLERANSI_S = 2.0
+
 MSG_ALANLARI = ('komut', 'metre', 'derece', 'yon', 'enlem', 'boylam', 'tur', 'saniye', 'mps')
 
 
@@ -62,7 +67,8 @@ class ExecutorNode(Node):
         self.guvenlik = Guvenlik(limitler)
         self.get_logger().info(f'Güvenlik limitleri: {limitler}')
 
-        self.px4 = PX4Arayuz(self, on_ek)
+        self.mod_max_deneme = int(p('mod_max_deneme', 5).value)
+        self.px4 = PX4Arayuz(self, on_ek, float(p('telemetri_zaman_asimi_s', 0.5).value))
         self.create_subscription(CommandList, '/drone/command', self._komut_cb, 10)
         self.create_subscription(Empty, '/drone/emergency_stop', self._acil_cb, 10)
         self.feedback_pub = self.create_publisher(Feedback, '/drone/feedback', 10)
@@ -76,6 +82,10 @@ class ExecutorNode(Node):
         self.isinma = 0
         self.bekle_bitis = None
         self._son_istek = 0          # offboard/arm isteklerini seyreltmek icin
+        self._telemetri_kayip = False
+        self._mod_deneme = 0         # in / eve_don kac kez gonderildi
+        self._mod_onaylandi = False  # PX4 beklenen moda gecti mi
+        self._offboard_disi = None   # gorev sirasinda offboard disinda kalinan ilk an
 
         self.dt = 1.0 / self.frekans
         self.create_timer(self.dt, self._tik)
@@ -134,15 +144,14 @@ class ExecutorNode(Node):
         t3 = self.get_clock().now().nanoseconds
         hiz = self.px4.hiz_vektoru() if self.px4.hazir else (0.0, 0.0, 0.0)
         self._olcum_yayinla(self.gecikme.baslat(msg, t3, hiz))
-        if not self.px4.hazir:
-            self._geri_bildir('reddedildi', 'PX4 konum verisi henüz yok')
-            self._olcum_yayinla(self.gecikme.kapat('reddedildi'))
+        # "dur" her seyin onune gecer: PX4 verisi yokken / bayatken BILE islenir.
+        if any(k['komut'] == 'dur' for k in komutlar):
+            self._dur(mesajlar.baslarken({'komut': 'dur'}))
             return
 
-        # "dur" her seyin onune gecer.
-        if komutlar[0]['komut'] == 'dur' and len(komutlar) == 1:
-            self._iptal()
-            self._geri_bildir('tamamlandi', mesajlar.baslarken(komutlar[0]))
+        if not self.px4.hazir:
+            self._geri_bildir('reddedildi', 'PX4 konum verisi yok ya da bayat')
+            self._olcum_yayinla(self.gecikme.kapat('reddedildi'))
             return
 
         # Kalkis sirasinda gelen komut kalkisi iptal etmez, arkasina eklenir.
@@ -177,8 +186,22 @@ class ExecutorNode(Node):
             self._siradaki()
 
     def _acil_cb(self, _msg):
-        self._iptal()
-        self._geri_bildir('tamamlandi', 'ACİL DUR: kuyruk boşaltıldı, yerinde asılı kalıyorum')
+        self._dur('ACİL DUR: kuyruk boşaltıldı, yerinde asılı kalıyorum')
+
+    def _dur(self, mesaj):
+        if self.px4.hazir:
+            self._iptal()
+        else:
+            # Konum bilinmiyor: hedefi bayat konuma cekme, yalnizca gorevi birak.
+            self._gorevi_birak()
+            mesaj = 'görev kuyruğu temizlendi (PX4 verisi yok: son hedefte kalınıyor)'
+        self._geri_bildir('acil_dur', mesaj)
+
+    def _gorevi_birak(self):
+        self.kuyruk.clear()
+        self.aktif = None
+        self.bekle_bitis = None
+        self._offboard_disi = None
 
     def _olcum_yayinla(self, o):
         if o is None:
@@ -218,6 +241,7 @@ class ExecutorNode(Node):
 
         if hedef.tip == 'hiz':
             self.hiz_siniri = hedef.mps
+            self._geri_bildir('tamamlandi', f'{ad} tamamlandı')
             return False
         if hedef.tip == 'dur':
             self._yerinde_kal()
@@ -237,13 +261,64 @@ class ExecutorNode(Node):
         elif hedef.tip == 'bekle':
             self.bekle_bitis = self.get_clock().now().nanoseconds / 1e9 + hedef.saniye
             self.durum = YURUTUYOR
-        elif hedef.tip == 'in':
-            self.px4.in_()
+        elif hedef.tip in ('in', 'eve_don'):
             self.durum = INIYOR
-        elif hedef.tip == 'eve_don':
-            self.px4.eve_don()
-            self.durum = INIYOR
+            self._mod_deneme = 0
+            self._mod_onaylandi = False
+            self._mod_gonder()
         return True
+
+    def _mod_gonder(self):
+        _, hedef = self.aktif
+        if hedef.tip == 'in':
+            self.px4.in_()
+        else:
+            self.px4.eve_don()
+        self._mod_deneme += 1
+        self._son_istek = self.get_clock().now().nanoseconds / 1e9
+
+    def _mod_denetle(self, simdi):
+        """in / eve_don: PX4 moda gecene kadar yeniden gonder; disaridan kesilirse birak."""
+        _, hedef = self.aktif
+        if self.px4.nav_durumu in BEKLENEN_MODLAR[hedef.tip]:
+            self._mod_onaylandi = True
+        elif self._mod_onaylandi:
+            self._gorevi_birak()
+            self.durum = HAVADA
+            self._geri_bildir('hata', 'iniş / eve dönüş dışarıdan kesildi; komut bekliyorum')
+        elif simdi - self._son_istek >= MOD_ARALIGI_S:
+            if self._mod_deneme < self.mod_max_deneme:
+                self._mod_gonder()
+            else:
+                self._iptal()
+                self._geri_bildir('hata', 'PX4 iniş / eve dönüş komutunu kabul etmedi')
+
+    def _offboard_denetle(self, simdi):
+        """Gorev sirasinda pilot / failsafe baska moda aldiysa zorla geri ALMA; gorevi birak."""
+        if not self.px4.havada or self.px4.offboardda:
+            self._offboard_disi = None
+            return False
+        if self._offboard_disi is None:
+            self._offboard_disi = simdi
+        if simdi - self._offboard_disi <= OFFBOARD_TOLERANSI_S:
+            return False
+        self._gorevi_birak()
+        self.durum = HAVADA
+        self._geri_bildir('hata', 'PX4 başka moda geçti (pilot / failsafe); görev iptal edildi')
+        return True
+
+    def _telemetri_koptu(self):
+        if self.setpoint is None:
+            return
+        # Akisi kesme: kisa kopmada PX4 offboard'dan dusmesin.
+        self.px4.kontrol_modu_yayinla(konum=True)
+        sp = self.setpoint
+        self.px4.hedef_yayinla(sp.x, sp.y, sp.z, sp.yaw)
+        if not self._telemetri_kayip:
+            self._telemetri_kayip = True
+            if self.aktif or self.kuyruk:
+                self._gorevi_birak()
+                self._geri_bildir('hata', 'PX4 verisi kesildi; görev iptal edildi')
 
     def _bitir(self):
         komut, _ = self.aktif
@@ -280,7 +355,13 @@ class ExecutorNode(Node):
 
     def _tik(self):
         if not self.px4.hazir:
+            self._telemetri_koptu()
             return
+        if self._telemetri_kayip:
+            self._telemetri_kayip = False
+            self.setpoint = self.final = self.px4.poz()
+            self.durum = HAVADA if self.px4.havada else BEKLEMEDE
+            self._geri_bildir('bilgi', 'PX4 verisi geri geldi')
         if self.setpoint is None:
             self.setpoint = self.final = self.px4.poz()
 
@@ -308,6 +389,8 @@ class ExecutorNode(Node):
                 self._bitir()
 
         elif self.durum == YURUTUYOR and self.aktif:
+            if self._offboard_denetle(simdi):
+                return
             _, hedef = self.aktif
             if hedef.tip == 'bekle':
                 if simdi >= self.bekle_bitis:
@@ -321,6 +404,8 @@ class ExecutorNode(Node):
                 self.setpoint = self.final = self.px4.poz()
                 if self.aktif:
                     self._bitir()
+            elif self.aktif:
+                self._mod_denetle(simdi)
 
         elif self.durum == HAVADA and not self.px4.armli:
             # Ornegin QGC'den elle inildi ya da failsafe.

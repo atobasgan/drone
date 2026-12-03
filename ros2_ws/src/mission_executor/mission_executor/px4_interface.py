@@ -31,8 +31,10 @@ class PX4Arayuz:
     olabilir; bu sinif ROS grafigine bakip dogru adi kendisi bulur.
     """
 
-    def __init__(self, node, on_ek='/fmu'):
+    def __init__(self, node, on_ek='/fmu', telemetri_zaman_asimi_s=0.5):
         self.node = node
+        self.telemetri_zaman_asimi_s = float(telemetri_zaman_asimi_s)
+        self._yerel_ns = 0     # son konum mesajinin geldigi an
         self.on_ek = on_ek.rstrip('/')
 
         self._mod_pub = node.create_publisher(
@@ -74,7 +76,7 @@ class PX4Arayuz:
             _, topic = max(bulunan)
             tip, alan = self._bekleyen.pop(taban)
             self._abonelikler.append(self.node.create_subscription(
-                tip, topic, lambda msg, a=alan: setattr(self, a, msg), PX4_QOS))
+                tip, topic, lambda msg, a=alan: self._al(a, msg), PX4_QOS))
             self.node.get_logger().info(f'PX4 abone: {topic}')
         if self._bekleyen:
             self._uyari_sayaci += 1
@@ -82,6 +84,11 @@ class PX4Arayuz:
                 self.node.get_logger().warn(
                     f'PX4 topic bekleniyor: {", ".join(self._bekleyen)} '
                     '(MicroXRCEAgent ve PX4 SITL calisiyor mu?)')
+
+    def _al(self, alan, msg):
+        setattr(self, alan, msg)
+        if alan == 'yerel':
+            self._yerel_ns = self.node.get_clock().now().nanoseconds
 
     # -- zaman ---------------------------------------------------------------
     def zaman_us(self):
@@ -139,7 +146,11 @@ class PX4Arayuz:
     # -- okumalar ----------------------------------------------------------------
     @property
     def hazir(self):
-        return self.yerel is not None and self.yerel.xy_valid and self.yerel.z_valid
+        """Konum verisi var, gecerli ve BAYAT DEGIL."""
+        if self.yerel is None or not (self.yerel.xy_valid and self.yerel.z_valid):
+            return False
+        yas_s = (self.node.get_clock().now().nanoseconds - self._yerel_ns) / 1e9
+        return yas_s <= self.telemetri_zaman_asimi_s
 
     def poz(self):
         y = self.yerel
@@ -158,6 +169,10 @@ class PX4Arayuz:
     def armli(self):
         return self.durum is not None and \
             self.durum.arming_state == VehicleStatus.ARMING_STATE_ARMED
+
+    @property
+    def nav_durumu(self):
+        return None if self.durum is None else self.durum.nav_state
 
     @property
     def offboardda(self):

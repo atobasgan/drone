@@ -9,7 +9,6 @@ import '../durum/telsiz_kontrolcusu.dart' show TelsizKontrolcusu;
 import '../geri_bildirim/geri_bildirimci.dart';
 import '../ses/cihaz_tanima.dart';
 import '../ses/mikrofon.dart';
-import 'rosbridge_servisi.dart';
 import 'sohbet_modelleri.dart';
 import 'sohbet_servisi.dart';
 
@@ -34,7 +33,8 @@ class SohbetKontrolcusu extends ChangeNotifier {
   }
 
   static const _anahtar = 'sohbetGecmisi';
-  static const adresAnahtari = 'rosbridgeAdresi'; // eski http adresi okunmasın
+  /// ws://IP:8765/telsiz?token=... (eski rosbridge / http adresleri okunmasın diye yeni anahtar)
+  static const adresAnahtari = 'telsizAdresi';
   static const sesliAnahtari = 'sohbetSesli';
 
   final SohbetServisi servis;

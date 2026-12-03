@@ -6,13 +6,19 @@ import 'dart:typed_data';
 import 'sohbet_modelleri.dart';
 
 /// Mesajı LLM uygulamasına yollar, cevabı olay akışı olarak döndürür.
-/// Testlerde sahtesi kullanılır.
+/// Testlerde sahtesi kullanılır. Gerçeği: TelsizSohbetServisi (telsiz_sohbet_servisi.dart).
 abstract class SohbetServisi {
   Stream<SohbetOlayi> gonder({required String id, required String mesaj, required String kaynak});
 
   /// Ham ses (16 kHz mono PCM16) -> yazı. İnternet yokken backend'deki STT.
   /// Başarısızlıkta istisna fırlatır; boş sonuç null döner.
   Future<String?> sesiYaziyaCevir(Uint8List pcm16);
+}
+
+/// Drone'u hemen durdurabilen servis (ekranda ACİL DUR düğmesi bununla açılır).
+/// Yürütücünün onayı gelmezse istisna fırlatır.
+abstract class AcilDurdurabilir {
+  Future<void> acilDur();
 }
 
 /// POST {adres}/chat  ->  text/event-stream (SSE). Sözleşme: SOHBET_API.md

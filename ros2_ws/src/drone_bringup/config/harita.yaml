@@ -1,5 +1,6 @@
 # Faz 5: harita komutlari (map_tools). harita.launch.py yukler.
 #   saglayici: osm (anahtarsiz, Overpass + Nominatim) | google (GOOGLE_MAPS_API_KEY ortam degiskeni)
+#              | yerel (yerler.json, internetsiz) | "yerel,osm" (sirayla). TEST kayitlari yalnizca simulasyon!
 harita_node:
   ros__parameters:
     saglayici: osm

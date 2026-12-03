@@ -165,3 +165,14 @@ python3 araclar/sahte_sim/sim_harita.py                 # ROS'suz uçtan uca (sa
 pip install pytest requests
 ./scripts/testleri_calistir.sh
 ```
+
+## Mobil uygulama (telsiz köprüsü)
+
+Telefon, `ros2_ws/src/mobile_bridge` köprüsüne bağlanır (port 8765, token'lı):
+
+```bash
+ros2 launch mobile_bridge telsiz.launch.py
+```
+
+Kurulum ve protokol: [mobil/BACKEND_BAGLANTISI.md](mobil/BACKEND_BAGLANTISI.md).
+Ankara simülasyon dünyası: `./simulasyon/gazebo_ankara.sh`.

@@ -64,6 +64,7 @@ Komutlar:
 - don {yon, derece}: yon = sag|sol; derece verilmezse 90
 - git_koordinat {enlem, boylam, irtifa_m?}
 - yakin_yere_git {tur}: tur = hastane|eczane|benzinlik|polis|itfaiye|okul|park|market
+- yere_git {ad}: adı söylenen yere git; ad = cümledeki yer adı, eksiz ve küçük harf ("anıtkabir'e uç" -> "anıtkabir")
 - bekle {saniye}
 - hiz_ayarla {mps}: hızı m/s olarak ayarla
 - eve_don {}: kalkış noktasına dön
@@ -86,6 +87,8 @@ Kurallar:
 "havalan ve 30 m ileri git" -> {"adimlar":[{"komut":"kalk"},{"komut":"git_yon","yon":"ileri","metre":30}]}
 "5 saniye bekle ardından eve dön" -> {"adimlar":[{"komut":"bekle","saniye":5},{"komut":"eve_don"}]}
 "en yakın hastaneye git" -> {"adimlar":[{"komut":"yakin_yere_git","tur":"hastane"}]}
+"anıtkabir'e uç" -> {"adimlar":[{"komut":"yere_git","ad":"anıtkabir"}]}
+"10 m yüksel sonra kızılay meydanına git" -> {"adimlar":[{"komut":"yuksel","metre":10},{"komut":"yere_git","ad":"kızılay meydanı"}]}
 "hızını 8 m s yap sonra batıya 100 m uç" -> {"adimlar":[{"komut":"hiz_ayarla","mps":8},{"komut":"git_yon","yon":"bati","metre":100}]}
 "20 m ileri 6.94 m s ile git sonra 5 m yüksel" -> {"adimlar":[{"komut":"git_yon","yon":"ileri","metre":20,"hiz":6.94},{"komut":"yuksel","metre":5}]}
 "bugün hava nasıl" -> {"adimlar":[{"komut":"bilinmiyor"}]}
@@ -98,6 +101,7 @@ Kurallar:
 YONLER = ['ileri', 'geri', 'sag', 'sol', 'kuzey', 'guney', 'dogu', 'bati']
 DON_YONLERI = ['sag', 'sol']
 YER_TURLERI = ['hastane', 'eczane', 'benzinlik', 'polis', 'itfaiye', 'okul', 'park', 'market']
+AD_MIN, AD_MAX = 2, 60      # yere_git 'ad' uzunluğu (GitHub faz5 eğitim verisiyle aynı sınır)
 
 SAYI = {'type': 'number'}
 ALANLAR = {
@@ -111,6 +115,8 @@ ALANLAR = {
     'hiz': SAYI,
     'yon': {'type': 'string', 'enum': YONLER},
     'tur': {'type': 'string', 'enum': YER_TURLERI},
+    # Serbest metin: yere_git'in yer adı. Koordinatı LLM DEĞİL map_tools/harita_node bulur.
+    'ad': {'type': 'string', 'minLength': AD_MIN, 'maxLength': AD_MAX},
 }
 
 # komut -> (zorunlu_alanlar, istege_bagli_alanlar)
@@ -124,6 +130,7 @@ KOMUTLAR: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     'don': (('yon', 'derece'), ()),
     'git_koordinat': (('enlem', 'boylam'), ('irtifa_m', 'hiz', 'mps')),
     'yakin_yere_git': (('tur',), ('hiz', 'mps')),
+    'yere_git': (('ad',), ()),
     'bekle': (('saniye',), ()),
     'hiz_ayarla': ((), ('mps', 'hiz')),
     'eve_don': ((), ()),
@@ -197,10 +204,18 @@ def dogrula(veri: Any) -> List[Dict[str, Any]]:
                 if isinstance(deger, bool) or not isinstance(deger, (int, float)):
                     raise SemaHatasi(f'{ad}.{alan} sayı değil')
                 deger = float(deger)
-            else:
-                gecerli = DON_YONLERI if (ad == 'don' and alan == 'yon') else ALANLAR[alan].get('enum', [])
+            elif 'enum' in ALANLAR[alan]:
+                gecerli = DON_YONLERI if (ad == 'don' and alan == 'yon') else ALANLAR[alan]['enum']
                 if deger not in gecerli:
                     raise SemaHatasi(f'{ad}.{alan} geçersiz: {deger!r}')
+            else:
+                # Serbest metin (yere_git.ad): tip + uzunluk; baştaki/sondaki boşluk ve kesme atılır
+                if not isinstance(deger, str):
+                    raise SemaHatasi(f'{ad}.{alan} metin değil')
+                deger = deger.strip().strip("'’").strip()
+                sema = ALANLAR[alan]
+                if not sema.get('minLength', 0) <= len(deger) <= sema.get('maxLength', 10 ** 6):
+                    raise SemaHatasi(f'{ad}.{alan} uzunluğu geçersiz: {deger!r}')
             yeni[alan] = deger
         temiz.append(yeni)
     return temiz

@@ -5,7 +5,7 @@
 
 None = aranan yaricapta yok. Ag hatasi, zaman asimi, gecersiz cevap -> HaritaHatasi.
 Saglayicilar ayni arayuzu uyguladigi icin harita_node hangisini kullandigini bilmez
-(parametre: saglayici = osm | google).
+(parametre: saglayici = yerel | osm | google).
 """
 from mission_executor.geo import haversine_m
 
